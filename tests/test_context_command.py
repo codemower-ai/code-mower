@@ -10,7 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from code_mower import context_command as command, context_packets, work_orders
+from code_mower import context_command as command, context_packets, context_work_order
 from code_mower import context_graph_connection as graph_connection
 from code_mower import context_graph_lifecycle as lifecycle
 from code_mower.context_contract import ContextError
@@ -60,7 +60,7 @@ class ContextCommandTests(unittest.TestCase):
             stack.enter_context(mock.patch.object(command, 'fetch_pull_request', return_value={'head': {'sha': f.head}}))
             stack.enter_context(mock.patch.object(command, 'fetch_issue_comments', return_value=self.comments))
             stack.enter_context(mock.patch.object(command.sys, 'stdin', SimpleNamespace(buffer=io.BytesIO(json.dumps(spec).encode()))))
-            result = work_orders.context_main(args)
+            result = command.context_main(args)
         return result, stdout.getvalue(), stderr.getvalue(), credentials.call_count
 
     def test_attach_publishes_pending_before_content_free_input_and_delivers_same_packet(self):
@@ -225,7 +225,7 @@ class GraphContextCommandTests(unittest.TestCase):
                 return_value={'head': {'sha': remote_head if remote_head is not None else self.head}}))
             stack.enter_context(mock.patch.object(command, 'fetch_issue_comments', return_value=self.comments))
             stack.enter_context(mock.patch.object(command.sys, 'stdin', SimpleNamespace(buffer=io.BytesIO(json.dumps(spec).encode()))))
-            code = work_orders.context_main(args)
+            code = command.context_main(args)
         return code, stdout.getvalue(), stderr.getvalue()
 
     def _attach_spec(self, pr=7):
@@ -306,7 +306,7 @@ class ContextWorkOrderTests(unittest.TestCase):
     def test_work_order_tracks_only_opaque_packet_and_does_not_expand_cloud_metadata(self):
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / 'work-order.md'
-            result = work_orders.draft_work_order(title='Bounded fix', source_text='Fix one regression.',
+            result = context_work_order.draft_work_order(title='Bounded fix', source_text='Fix one regression.',
                 repo='owner/repo', role_lenses=['qa'], review_lanes=['claude-audit'], output=output,
                 context_packet='a' * 32)
             self.assertEqual(result['context_packet'], 'a' * 32)
@@ -316,7 +316,7 @@ class ContextWorkOrderTests(unittest.TestCase):
             self.assertNotIn('context_packet', json.dumps(event))
             invalid = Path(tmp) / 'invalid.md'
             with self.assertRaises(ContextError):
-                work_orders.draft_work_order(title='Bounded fix', source_text='Fix one regression.',
+                context_work_order.draft_work_order(title='Bounded fix', source_text='Fix one regression.',
                     repo='owner/repo', role_lenses=['qa'], review_lanes=['claude-audit'], output=invalid,
                     context_packet='../private-packet.json')
             self.assertFalse(invalid.exists())

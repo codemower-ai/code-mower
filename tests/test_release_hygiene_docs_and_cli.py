@@ -90,10 +90,8 @@ class ReleaseHygieneDocsAndCliTests(_ReleaseHygieneBase):
                 "muse-cli",
                 "next-steps",
                 "package",
-                "plan",
                 "policy",
                 "preflight",
-                "project-context",
                 "prompts",
                 "productivity",
                 "providers",
@@ -108,7 +106,6 @@ class ReleaseHygieneDocsAndCliTests(_ReleaseHygieneBase):
                 "telemetry",
                 "tracker",
                 "upgrade",
-                "work-order",
                 "worker",
             ),
         )

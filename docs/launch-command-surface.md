@@ -36,12 +36,7 @@ Select any additional builder or reviewer explicitly.
 | Command | Purpose | Writes? | Network? |
 | --- | --- | --- | --- |
 | `code-mower app create --webhook-url https://gate.example.com/webhook --profile active_pr_ops --allow-checks-write --allow-actions-read --allow-contents-read` | Preview (or `--apply` to run) the local GitHub App Manifest flow and optional Railway deployment bootstrap. | local env / manifest preview (writes credentials with `--apply`) | GitHub App Manifest API with `--apply` |
-| `code-mower project-context init --project-name "My Product"` | Create editable local project doctrine docs. | yes, local only | no |
 | `code-mower context add --external path/to/doc.md` | Record external planning context as a metadata-only local manifest. | yes, local only | no |
-| `code-mower plan from-github-issue owner/repo#123 --post` | Turn a GitHub issue into a plan and post a structured plan comment back to the issue. | optional local output | GitHub |
-| `code-mower plan from-issue ...` | Turn copied issue text into a local/offline planning artifact. | yes, local only | no |
-| `code-mower work-order draft ...` | Create an implementation contract from a plan or prompt, plus a metadata-only `*.cloud-event.json` sidecar. | yes, local only | no |
-| `code-mower work-order attach-delivery ...` | Attach PR, reviewer-check, and merge identifiers to a work-order sidecar without source, diffs, transcripts, or issue bodies. | yes, local only | no |
 | `code-mower builder record --provider grok_bot --executor cursor_cloud_agent ...` | Record source-free builder provenance after an agent opens a branch or PR. | yes, local only | no |
 | `code-mower lanes status --repo OWNER/REPO --show-local-paths` | Include local cwd paths in the status snapshot for local debugging. | no | GitHub optional |
 | `code-mower productivity report --repo OWNER/REPO --cloud-event PATH --json` | Include metadata-only `productivity_summary` aggregate event files and print the stable report JSON. | no | no |
@@ -114,7 +109,7 @@ These commands are real, but they are not the first-user spine.
   `clear-stale`, `blind-review`, `decide`.
 - Migration and packaging internals: `package`, `bootstrap`, advanced
   `migration` subcommands.
-- Planning and authoring-intelligence surfaces: `work-order`, `builder`,
+- Planning and authoring-intelligence surfaces: `context`, `builder`,
   `builder-experiment`, `telemetry`, future ACP or orchestrator bridges.
 
 The planning commands are local-first and safe to try early, but they are not

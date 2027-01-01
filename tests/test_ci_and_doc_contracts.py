@@ -330,7 +330,7 @@ def validate_cli_command(tokens: Sequence[str]) -> str | None:
     if subcommand != "init":
         return None
     rest = list(tokens[2:])
-    if rest[:1] in (["auth"], ["project-context"]):
+    if rest[:1] == ["auth"]:
         return f"unsupported init submode {rest[0]!r} in offline doc check: {' '.join(tokens)!r}"
     if any(arg in {"-h", "--help", "--help-all"} for arg in rest):
         return None if rest in (["-h"], ["--help"]) else f"unexpected args with help: {' '.join(tokens)!r}"
@@ -348,7 +348,6 @@ def validate_cli_command(tokens: Sequence[str]) -> str | None:
     with (
         mock.patch.object(code_mower_init, "_init_v2", side_effect=_fake_init_v2),
         mock.patch.object(code_mower_init, "_auth_main", side_effect=_forbid),
-        mock.patch.object(cli.code_mower_work_orders, "project_context_main", side_effect=_forbid),
         contextlib.redirect_stdout(output),
         contextlib.redirect_stderr(output),
     ):
@@ -479,7 +478,6 @@ class CanonicalDocCLIContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / "should-not-write.env"
             self.assertIsNotNone(validate_cli_command(["code-mower", "init", "auth", "gemini", "--force", "--path", str(target)]))
-            self.assertIsNotNone(validate_cli_command(["code-mower", "init", "project-context", "--project-name", "X"]))
             self.assertFalse(target.exists())
 
     def test_doc_contract_handles_chaining_comments_continuations_vars_hashes_and_fences(self) -> None:
@@ -487,8 +485,8 @@ class CanonicalDocCLIContractTests(unittest.TestCase):
             "Preview `code-mower init --preset <solo|team|regulated>` first.\n```console\n"
             "$ code-mower init \\\n  --preset team --apply --output-dir \"$OUT_DIR\" && code-mower smoke # don't fail\n"
             "code-mower init --preset solo; code-mower doctor #preview\n"
-            "code-mower plan from-github-issue owner/repo#123 --post\n"
-            "code-mower plan from-issue --title \"#123\" # quoted hash stays\n```\n"
+            "code-mower gate explain --pr owner/repo#123\n"
+            "code-mower decide --note \"#123\" # quoted hash stays\n```\n"
         )
         commands = extract_doc_cli_commands(valid)
         self.assertEqual(len(commands), 9)
