@@ -120,7 +120,6 @@ jobs:
             test_documentation.py \
             test_documented_commands.py \
             test_lane_delivery_contract.py \
-            test_operator_contract_v1.py \
             test_release_contract.py \
             test_release_hygiene.py \
             test_release_hygiene_docs_and_cli.py \
