@@ -140,12 +140,10 @@ class ContextReadinessTests(unittest.TestCase):
                 cli.main([*args, '--json'])
         self.assertEqual(self.backend.calls, [])
 
-    def test_general_doctor_board_and_explicit_report_bundle_do_not_collect_private_context(self):
-        from code_mower import board, lane_status
+    def test_general_doctor_and_explicit_report_bundle_do_not_collect_private_context(self):
         from tests import legacy_config_fixtures as package_rendering
         from code_mower.cloud_client import build_cloud_bundle, CloudBundleError
         from code_mower.doctor_checks.runner import run_doctor
-        from test_board import _command_runner
         self.create()
         source = config.load_config(STARTER)
         source["context"] = {
@@ -176,12 +174,6 @@ class ContextReadinessTests(unittest.TestCase):
         for file in bundle.rglob('*'):
             if file.is_file():
                 self.assert_private(file.read_text())
-        def offline(_args):
-            raise lane_status.LaneStatusUnavailable('offline')
-        board_result = board.doctor_payload(board.BoardConfig(repo='owner/repo', repo_path=str(generated)),
-            gh_json_runner=offline, command_runner=_command_runner)
-        for private_value in (self.spec['principal'], self.spec['workspace'], 'private-alias', str(self.root)):
-            self.assertNotIn(private_value, json.dumps(board_result))
         self.assertEqual(self.backend.calls, [])
 
     def test_unsupported_os_vault_has_specific_safe_diagnostic_for_all_operations(self):

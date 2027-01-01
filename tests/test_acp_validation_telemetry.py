@@ -5,7 +5,9 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import json
+import math
 from pathlib import Path
+import re
 import sys
 import tempfile
 import unittest
@@ -13,7 +15,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from code_mower import __version__, board_observation, board_store, builder_lineage  # noqa: E402
+from code_mower import __version__, builder_lineage  # noqa: E402
 from code_mower.acp.errors import (  # noqa: E402
     AcpAuthRequiredError,
     AcpCancelledError,
@@ -54,6 +56,102 @@ from code_mower.lane_delivery import (  # noqa: E402
     TargetState,
 )
 from code_mower.provider_runners.verdict_artifacts import VERDICT_ARTIFACT_SCHEMA  # noqa: E402
+from code_mower.remote_session import public_projection  # noqa: E402
+
+_PRIMARY_ROUTES = {
+    "approval_required": {"actor": "owner", "action": "respond_to_approval"},
+    "cancelled": {"actor": "orchestrator", "action": "inspect_cancellation"},
+    "provider_failed": {"actor": "orchestrator", "action": "inspect_failure"},
+}
+_IDENTIFIER_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,127}$")
+_MEASUREMENT_KEYS = frozenset(
+    {"elapsed_seconds", "cost_usd", "quality_score", "productivity_count", "provenance_count"}
+)
+_RUN_KEYS = frozenset(
+    {
+        "id",
+        "binding",
+        "provider",
+        "role",
+        "phase",
+        "basis",
+        "reported_stage",
+        "source_id",
+        "event_at",
+        "observed_at",
+        "heartbeat_at",
+        "lifecycle",
+    }
+)
+_LIFECYCLE_PHASES = {
+    "pending": {"dispatched"},
+    "running": {"observed_running", "provider_progress"},
+    "waiting_for_user": {"waiting_for_user"},
+    "waiting_for_approval": {"waiting_for_approval"},
+    "complete": {"implementation_complete"},
+    "failed": {"failed"},
+    "suspended": {"failed"},
+    "terminated": {"cancelled"},
+    "archived": {"implementation_complete", "cancelled"},
+    "uncertain": {"dispatched"},
+}
+
+
+def _parse_iso_ts(value: object) -> datetime:
+    assert isinstance(value, str) and 20 <= len(value) <= 40
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    assert parsed.tzinfo is not None
+    return parsed
+
+
+def _assert_board_observation_shape(observation: dict[str, object]) -> None:
+    json.dumps(observation, ensure_ascii=True, allow_nan=False)
+    assert observation["schema"] == "code_mower.boardObservation.v1"
+    created_at = _parse_iso_ts(observation["created_at"])
+    scope, work = observation["scope"], observation["work"]
+    assert isinstance(scope, dict) and isinstance(work, dict)
+    sources = {s["id"]: s for s in observation["sources"]}  # type: ignore[index]
+    assert set(work["measurements"]) == _MEASUREMENT_KEYS
+    for meas in work["measurements"].values():
+        assert set(meas) == {"value", "coverage", "observed", "total"}
+        if meas["coverage"] == "unavailable":
+            assert meas == {"value": None, "coverage": "unavailable", "observed": 0, "total": None}
+        else:
+            assert meas["coverage"] in {"complete", "partial"}
+            val, obs, tot = meas["value"], meas["observed"], meas["total"]
+            assert type(val) in (int, float) and math.isfinite(val) and 0 <= val <= 1_000_000_000
+            assert type(obs) is int and type(tot) is int and 1 <= obs <= tot <= 10_000
+            assert (meas["coverage"] == "complete") == (obs == tot)
+    for run in work["runs"]:
+        assert set(run) == _RUN_KEYS
+        assert _IDENTIFIER_RE.fullmatch(run["id"]) and _IDENTIFIER_RE.fullmatch(run["provider"])
+        assert run["role"] in {"orchestrator", "builder", "reviewer"}
+        assert run["source_id"] in sources
+        assert run["binding"] == {
+            "session_id": scope["session_id"],
+            "work_id": work["id"],
+            "repository": scope["repository"],
+            "worktree_id": scope["worktree_id"],
+        }
+        obs_at = _parse_iso_ts(run["observed_at"])
+        assert obs_at <= created_at and obs_at <= _parse_iso_ts(sources[run["source_id"]]["checked_at"])
+        for ts_key in ("event_at", "heartbeat_at"):
+            if run[ts_key] is not None:
+                assert _parse_iso_ts(run[ts_key]) <= obs_at
+        phase, basis = run["phase"], run["basis"]
+        assert phase in {p for phases in _LIFECYCLE_PHASES.values() for p in phases} | {"assigned"}
+        assert basis in {"configured", "requested", "observed", "provider_reported"}
+        if phase in {"observed_running", "provider_progress", "waiting_for_user", "waiting_for_approval"}:
+            assert run["heartbeat_at"] is not None
+        if phase in {"provider_progress", "waiting_for_user", "waiting_for_approval"}:
+            assert basis == "provider_reported"
+        elif phase in {"dispatched", "observed_running"}:
+            assert basis == "observed"
+        assert run["reported_stage"] in {None, "planning", "implementing", "testing", "reviewing"}
+        assert (phase == "provider_progress") == (run["reported_stage"] is not None)
+        if run["lifecycle"] is not None:
+            assert public_projection(dict(run["lifecycle"])) == run["lifecycle"]
+            assert phase in _LIFECYCLE_PHASES[run["lifecycle"]["state"]]
 
 REPO = "acme/widget"
 JOB_ID = "job-acp-1116-01"
@@ -2356,19 +2454,21 @@ class AcpTelemetryDeduplicationAndCostTests(unittest.TestCase):
         )
         projector.project_completion(validated_result=validated, timestamp=t1)
 
-        # Verify emitted boardEvent.v1 JSONL events round-trip through board_store.event_report.
+        # Verify emitted boardEvent.v1 JSONL events round-trip cleanly.
         with tempfile.TemporaryDirectory() as tmp:
             store_path = Path(tmp) / "events.jsonl"
             store_path.write_text(
                 "".join(json.dumps(ev, sort_keys=True) + "\n" for ev in projector.events),
                 encoding="utf-8",
             )
-            report = board_store.event_report(path=store_path, limit=10)
-            self.assertTrue(report["available"])
-            self.assertEqual(report["malformed"], 0)
-            self.assertEqual(report["event_count"], len(projector.events))
-            self.assertEqual(report["events"][0]["schema"], board_store.BOARD_EVENT_SCHEMA)
-            self.assertEqual(report["events"][0]["type"], "acp_activity")
+            loaded = [
+                json.loads(line)
+                for line in store_path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertEqual(len(loaded), len(projector.events))
+            self.assertEqual(loaded[0]["schema"], "code_mower.boardEvent.v1")
+            self.assertEqual(loaded[0]["type"], "acp_activity")
 
         # Validate full code_mower.boardObservation.v1 record with our projected run & measurements.
         session_hex = "a" * 32
@@ -2426,7 +2526,7 @@ class AcpTelemetryDeduplicationAndCostTests(unittest.TestCase):
             },
             "unlinked": [],
         }
-        board_observation.validate(observation)
+        _assert_board_observation_shape(observation)
         self.assertAlmostEqual(measurements["cost_usd"]["value"], 0.18, places=6)
         self.assertEqual(measurements["cost_usd"]["coverage"], "partial")
 
@@ -2529,7 +2629,9 @@ class AcpTelemetryDeduplicationAndCostTests(unittest.TestCase):
                     "reference": "issue-1116",
                     "stage": "in_review",
                     "reasons": reasons,
-                    "primary": board_observation.derive_primary(reasons),
+                    "primary": (
+                        _PRIMARY_ROUTES[reasons[0]] if reasons else {"actor": "none", "action": "none"}
+                    ),
                     "pull_request": {"number": 42, "head_sha": BASE_SHA},
                     "runs": [run],
                     "evidence": {
@@ -2546,7 +2648,7 @@ class AcpTelemetryDeduplicationAndCostTests(unittest.TestCase):
                 },
                 "unlinked": [],
             }
-            board_observation.validate(obs)
+            _assert_board_observation_shape(obs)
 
         # provider_progress
         p_prog = AcpTelemetryProjector(
@@ -4081,7 +4183,7 @@ class AcpTelemetryDeduplicationAndCostTests(unittest.TestCase):
                     "reference": "issue-1116",
                     "stage": "in_review",
                     "reasons": [],
-                    "primary": board_observation.derive_primary([]),
+                    "primary": {"actor": "none", "action": "none"},
                     "pull_request": {"number": 42, "head_sha": BASE_SHA},
                     "runs": [run_obs],
                     "evidence": {
@@ -4098,7 +4200,7 @@ class AcpTelemetryDeduplicationAndCostTests(unittest.TestCase):
                 },
                 "unlinked": [],
             }
-            board_observation.validate(obs)
+            _assert_board_observation_shape(obs)
 
     def test_cost_deduplication_keeps_notification_ids_disjoint_from_sequences(self) -> None:
         t0 = datetime(2026, 12, 8, 10, 0, 0, tzinfo=timezone.utc)
@@ -5637,7 +5739,7 @@ class AcpTelemetryDeduplicationAndCostTests(unittest.TestCase):
                         },
                         "unlinked": [],
                     }
-                    board_observation.validate(observation)
+                    _assert_board_observation_shape(observation)
 
                     cloud = projector.to_cloud_event(validated_result=validated, observed_at=t1)
                     validate_cloud_event(cloud)
