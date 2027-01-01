@@ -20,8 +20,6 @@ sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT))
 
 from code_mower import audit_progress
-from code_mower import board as code_mower_board
-from code_mower import board_store as code_mower_board_store
 from code_mower import calibration as calibration_pkg
 from code_mower import cloud as code_mower_cloud
 from code_mower import code_mower_calibration
@@ -29,6 +27,7 @@ from code_mower import codex_audit_pr
 from code_mower import cli as code_mower_cli
 from code_mower import doctor
 from code_mower import next_steps
+from code_mower import productivity_report
 from code_mower import provider_templates
 from code_mower import secrets as code_mower_secrets
 from code_mower import provider_runners
@@ -641,29 +640,49 @@ exit 1
         self.assertIn("examples/board-demo/README.md", readme)
         self.assertIn("../examples/board-demo/README.md", quickstart)
 
-        report = code_mower_board_store.event_report(
-            path=demo_dir / "board-events.jsonl",
-            limit=10,
-        )
-        timelines = code_mower_board.timelines_payload(
-            code_mower_board.BoardConfig(
-                repo="example/widget-service",
-                store_path=str(demo_dir / "board-events.jsonl"),
-                spend_path=str(demo_dir / "reviewer-spend.json"),
-            )
-        )
+        raw_lines = [
+            line
+            for line in (demo_dir / "board-events.jsonl").read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        events = [json.loads(line) for line in raw_lines]
         spend = json.loads((demo_dir / "reviewer-spend.json").read_text(encoding="utf-8"))
+        report = productivity_report.build_report(
+            repo="example/widget-service",
+            repo_path=demo_dir,
+            store_path=demo_dir / "board-events.jsonl",
+            spend_path=demo_dir / "reviewer-spend.json",
+        )
         public_text = "\n".join(path.read_text(encoding="utf-8") for path in sorted(demo_dir.iterdir()))
 
-        self.assertEqual(report["schema"], code_mower_board_store.BOARD_EVENT_STORE_SCHEMA)
-        self.assertEqual(report["event_count"], 2)
-        self.assertEqual(report["malformed"], 0)
+        self.assertEqual(len(events), 2)
+        for event in events:
+            self.assertEqual(event["schema"], "code_mower.boardEvent.v1")
+            self.assertEqual(event["type"], "status_snapshot")
+            self.assertEqual(event["repo"], "example/widget-service")
+            self.assertEqual(event["snapshot"]["schema"], "code_mower.laneStatus.v1")
+            self.assertIsInstance(event["snapshot"]["remote"]["pull_requests"], list)
+        blocked_labels = {
+            label
+            for event in events
+            for pr in event["snapshot"]["remote"]["pull_requests"]
+            for label in pr["labels"]["blocked"]
+        }
+        self.assertIn("codex-audit-blocked", blocked_labels)
+        self.assertTrue(report["source"]["board_events"]["available"])
+        self.assertEqual(report["source"]["board_events"]["event_count"], 2)
+        self.assertEqual(report["source"]["board_events"]["used_events"], 2)
+        self.assertEqual(report["metrics"]["audit_blocked_count"], 1)
+        self.assertEqual(report["metrics"]["audit_pass_count"], 2)
         self.assertEqual(spend["schema"], "code_mower.reviewerSpend.v1")
         self.assertIn(
             ("codex-audit", "BLOCKED"),
-            {(entry["lane"], entry["verdict"]) for entry in timelines["verdicts"]["entries"]},
+            {(entry["lane"], entry["verdict"]) for entry in spend["runs"]},
         )
-        self.assertEqual(timelines["spend"]["groups"][0]["lane"], "claude-audit")
+        self.assertIn(
+            "claude-audit",
+            {group["lane"] for group in report["spend"]["by_lane"]},
+        )
         self.assertIn("metadata-only", public_text)
         self.assertNotIn("/" + "Users/", public_text)
         self.assertNotIn("/private" + "/tmp", public_text)

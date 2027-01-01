@@ -8,7 +8,7 @@ import tempfile
 from pathlib import Path
 from unittest import TestCase
 
-from code_mower import board_store, lane_status, productivity_report, reviewer_spend
+from code_mower import lane_status, productivity_report, reviewer_spend
 
 
 NOW = datetime(2026, 9, 3, 12, 0, tzinfo=UTC)
@@ -162,18 +162,37 @@ def _empty_live_status() -> dict[str, object]:
     return status
 
 
+def _snapshot_event(snapshot: dict[str, object], *, now: datetime) -> dict[str, object]:
+    return {
+        "schema": "code_mower.boardEvent.v1",
+        "type": "status_snapshot",
+        "created_at": now.astimezone(UTC).isoformat().replace("+00:00", "Z"),
+        "repo": str(snapshot.get("repo") or ""),
+        "snapshot_schema": str(snapshot.get("schema") or ""),
+        "snapshot": snapshot,
+    }
+
+
+def _append_snapshot(
+    snapshot: dict[str, object], *, path: Path, now: datetime
+) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(_snapshot_event(snapshot, now=now)) + "\n")
+
+
 class ProductivityReportTests(TestCase):
     def test_report_combines_board_spend_and_cloud_events(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             store_path = root / "events.jsonl"
             spend_path = root / "reviewer-spend.json"
-            board_store.append_snapshot(
+            _append_snapshot(
                 _status(verdict_label="codex-audit-blocked", owner_actions=1),
                 path=store_path,
                 now=NOW,
             )
-            board_store.append_snapshot(
+            _append_snapshot(
                 _status(verdict_label="codex-audit-done"),
                 path=store_path,
                 now=NOW + timedelta(minutes=2),
@@ -390,7 +409,7 @@ class ProductivityReportTests(TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             store_path = root / "events.jsonl"
-            board_store.append_snapshot(
+            _append_snapshot(
                 _status(verdict_label="codex-audit-blocked"),
                 path=store_path,
                 now=NOW,
@@ -422,7 +441,7 @@ class ProductivityReportTests(TestCase):
                 "status": "warn",
                 "alerts": [{"kind": "blocked-audit", "pr_number": 42}],
             }
-            board_store.append_snapshot(historical, path=store_path, now=NOW)
+            _append_snapshot(historical, path=store_path, now=NOW)
             unavailable = _empty_live_status()
             unavailable_remote = unavailable["remote"]
             assert isinstance(unavailable_remote, dict)
@@ -627,7 +646,7 @@ class ProductivityReportTests(TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             store_path = root / "events.jsonl"
-            board_store.append_snapshot(
+            _append_snapshot(
                 _status(verdict_label="codex-audit-blocked"),
                 path=store_path,
                 now=NOW,
@@ -678,7 +697,7 @@ class ProductivityReportTests(TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             store_path = root / "events.jsonl"
-            valid_event = board_store.snapshot_event(_status(verdict_label="codex-audit-done"), now=NOW)
+            valid_event = _snapshot_event(_status(verdict_label="codex-audit-done"), now=NOW)
             store_path.write_text(
                 "\n".join(
                     [
