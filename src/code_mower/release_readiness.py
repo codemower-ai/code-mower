@@ -227,8 +227,7 @@ def _post_merge_runbook_markers(release_tag: str, package_index_spec: str) -> tu
         "--verify-tag",
         "code-mower release campaign create",
         "--required-providers claude,codex",
-        "code-mower board stop --repo",
-        'board_wait.py" serving \\',
+        f'git -C "$RELEASE_CHECKOUT" fetch --no-tags origin "+refs/tags/{release_tag}:refs/tags/{release_tag}"',
         "code-mower release campaign upload --release-tag",
         "code-mower cloud board-snapshot",
         "code-mower cloud upload",
@@ -242,7 +241,8 @@ def _post_merge_runbook_assertions(version: str, release_tag: str) -> tuple[str,
     Ordered presence of commands cannot show that an irreversible step is gated:
     each entry here is the assertion whose removal would let the release proceed
     on an unverified merge commit, workflow run, publish-job posture, artifact
-    source, Release asset, authorized campaign, publish variable, or Board.
+    source, Release asset, authorized campaign, publish variable, or
+    post-release verification.
     """
 
     assertions = (
@@ -340,18 +340,13 @@ def _post_merge_runbook_assertions(version: str, release_tag: str) -> tuple[str,
         "env -u PIP_INDEX_URL -u PIP_EXTRA_INDEX_URL -u PIP_FIND_LINKS",
         "-u PIP_NO_INDEX",
         "--pip-args='--isolated --no-cache-dir'",
-        # Boards stop, are waited for, and only then restart from the release.
+        # Re-bind the release checkout to the published tag after the campaign
+        # so subsequent steps stay anchored to the exact release commit.
         'test "$(git -C "$RELEASE_CHECKOUT" rev-parse HEAD)" = "$RELEASE_SHA"',
         # The release checkout is cloned before the tag exists, so the tag is
         # fetched into it before its target is compared with the release commit.
         'git -C "$RELEASE_CHECKOUT" fetch --no-tags origin "+refs/tags/{release_tag}:refs/tags/{release_tag}"',
         'test "$(git -C "$RELEASE_CHECKOUT" rev-list -n 1 {release_tag})" = "$RELEASE_SHA"',
-        'board_wait.py" gone 5332',
-        # Serving is only satisfied by the expected repository on each port.
-        'and row.get("repo") == expected_repo',
-        'raise SystemExit("serving mode requires PORT=REPO for every port")',
-        '"5332=codemower-ai/code-mower" "5333=$BOARD_5333_REPO"',
-        'raise SystemExit(f"ports still not {mode} within {DEADLINE_SECONDS}s: {pending}")',
         # The required campaign is a parsed gate, not printed output.
         '>"$CAMPAIGN_DIR/watch.json"',
         '>"$CAMPAIGN_DIR/status.json"',
@@ -538,10 +533,6 @@ def _post_merge_runbook_assertions(version: str, release_tag: str) -> tuple[str,
         'problems.append("board snapshot was not collected from the exact clean release checkout")',
         'problems.append("board event does not carry the release checkout provenance")',
         'raise SystemExit(f"board snapshot upload is not a verified gate: {problems}")',
-        # Every Board repository path is the checkout of its paired slug, so a
-        # path cannot serve another repository's history under the wrong name.
-        'raise SystemExit("a Board repository path does not match its paired slug")',
-        'assert_board_repo_paths.py" \\',
     )
     return tuple(
         marker.replace("{release_tag}", release_tag).replace(

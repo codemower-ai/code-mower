@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import unittest
-import json
 import os
 import importlib.util
 import re
@@ -15,7 +14,6 @@ from contextlib import chdir
 from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
-from unittest import mock
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -640,128 +638,26 @@ class ReleaseHygieneTests(_ReleaseHygieneBase):
         for private in ("provider-config-dir\"", "DEVIN_API_KEY="):
             self.assertNotIn(private, runbook)
 
-    def test_runbook_board_restart_waits_and_polls_every_port(self) -> None:
+    def test_runbook_step_15_rebinds_tag_and_retires_local_board(
+        self,
+    ) -> None:
+        pypi_doc = (ROOT / "docs" / "pypi-release.md").read_text(encoding="utf-8")
         runbook = self._runbook_section()
-        boards = runbook.partition("### 15. Restart the reconciled Board inventory")[2]
+        step_15 = runbook.partition(
+            "### 15. Re-bind the release checkout tag (local Board restart retired)"
+        )[2].partition("### 16.")[0]
 
+        self.assertTrue(step_15, "Step 15 tag re-binding section is missing")
         self.assertIn(
-            'test "$(git -C "$RELEASE_CHECKOUT" rev-parse HEAD)"'
-            ' = "$RELEASE_SHA"',
-            boards,
+            'test "$(git -C "$RELEASE_CHECKOUT" rev-parse HEAD)" = "$RELEASE_SHA"',
+            step_15,
         )
-        # A transient stop is bound by both --repo and --port, so a reused
-        # port cannot make it stop a different repository's listener.
-        self.assertIn(
-            "code-mower board stop --repo codemower-ai/code-mower --port 5332 --yes --json",
-            boards,
-        )
-        self.assertIn(
-            'code-mower board stop --repo "$BOARD_5333_REPO" --port 5333 --yes --json',
-            boards,
-        )
-        self.assertIn('board_wait.py" gone 5332', boards)
-        self.assertIn('board_wait.py" gone 5333', boards)
-        self.assertIn('board_wait.py" serving \\', boards)
-        self.assertIn(
-            '"5332=codemower-ai/code-mower" "5333=$BOARD_5333_REPO"',
-            boards,
-        )
-        self.assertIn('and row.get("repo") == expected_repo', boards)
-        self.assertIn(
-            'raise SystemExit("serving mode requires PORT=REPO for every port")',
-            boards,
-        )
-        # A managed port is restarted in place, never replaced by a transient
-        # `nohup ... serve`, and its status is verified before and after.
-        self.assertIn("code-mower board service restart --repo codemower-ai/code-mower", boards)
-        self.assertIn('code-mower board service restart --repo "$BOARD_5333_REPO"', boards)
-        self.assertIn("--replace --json", boards)
-        self.assertIn("code-mower board service status --port 5332 --json", boards)
-        self.assertIn("code-mower board service status --port 5333 --json", boards)
-        self.assertIn('test "$BOARD_5332_MODE_AFTER" = "$BOARD_5332_MODE"', boards)
-        self.assertIn('test "$BOARD_5333_MODE_AFTER" = "$BOARD_5333_MODE"', boards)
-        self.assertNotIn("code-mower board doctor", boards)
-        self.assertNotIn("board reset --", boards)
-        self.assertNotIn("pkill", boards)
-        for port in ("5332", "5333"):
-            with self.subTest(port=port):
-                self.assertIn(port, boards)
-        self.assertNotIn("5342", boards)
-        self.assertNotIn("5344", boards)
-
-    def test_runbook_board_service_mode_fails_closed_on_unclassifiable_status(self) -> None:
-        runbook = self._runbook_section()
-        boards = runbook.partition("### 15. Restart the reconciled Board inventory")[2]
-        snippet = boards.partition('cat >"$RELEASE_ENV/board_service_mode.py" <<\'PY\'')[2]
-        snippet = snippet.partition("\nPY\n")[0]
-        snippet = snippet.rpartition("\nmain()")[0]
-        namespace: dict[str, object] = {}
-        exec(compile(snippet, "board_service_mode.py", "exec"), namespace)  # noqa: S102
-        classify = namespace["main"]
-
-        def run(port: str, payload: object) -> tuple[int, str]:
-            out = StringIO()
-            with mock.patch.object(sys, "argv", ["board_service_mode.py", port]), \
-                mock.patch.object(sys, "stdin", StringIO(json.dumps(payload))), \
-                redirect_stdout(out):
-                try:
-                    classify()
-                    return 0, out.getvalue().strip()
-                except SystemExit as exc:
-                    return 1, str(exc)
-
-        SCHEMA = "code_mower.boardServiceStatus.v1"
-
-        code, result = run(
-            "5332", {"schema": SCHEMA, "status": "not_installed", "services": []}
-        )
-        self.assertEqual((code, result), (0, "transient"))
-
-        code, result = run(
-            "5332",
-            {"schema": SCHEMA, "status": "ok", "services": [{"port": 5332}]},
-        )
-        self.assertEqual((code, result), (0, "managed"))
-
-        # A stale-but-installed binding is still managed; restart heals it.
-        code, result = run(
-            "5332",
-            {"schema": SCHEMA, "status": "delayed_health_failed", "services": [{"port": 5332}]},
-        )
-        self.assertEqual((code, result), (0, "managed"))
-
-        for label, payload in (
-            ("unsupported_platform", {
-                "schema": SCHEMA, "status": "unsupported_platform", "services": [],
-            }),
-            ("wrong_port_row", {
-                "schema": SCHEMA, "status": "ok", "services": [{"port": 5333}],
-            }),
-            ("ambiguous_extra_row", {
-                "schema": SCHEMA,
-                "status": "ok",
-                "services": [{"port": 5332}, {"port": 5332}],
-            }),
-            ("not_installed_with_a_row", {
-                "schema": SCHEMA,
-                "status": "not_installed",
-                "services": [{"port": 5332}],
-            }),
-            # Unrelated or changed JSON must not be accepted just because it
-            # happens to carry a matching status/services shape.
-            ("wrong_schema", {
-                "schema": "code_mower.somethingElse.v1",
-                "status": "ok",
-                "services": [{"port": 5332}],
-            }),
-            ("missing_schema", {"status": "ok", "services": [{"port": 5332}]}),
-            # A non-dict row must not raise AttributeError from `.get`.
-            ("non_dict_row", {"schema": SCHEMA, "status": "ok", "services": ["not-a-row"]}),
-            ("non_dict_payload", ["not-an-object"]),
-        ):
-            with self.subTest(case=label):
-                code, _ = run("5332", payload)
-                self.assertEqual(code, 1)
+        self.assertIn("code-mower doctor --fleet", step_15)
+        self.assertIn("code-mower mcp serve", step_15)
+        self.assertNotIn("code-mower board", pypi_doc)
+        self.assertNotIn("board_wait.py", pypi_doc)
+        self.assertNotIn("board_service_mode.py", pypi_doc)
+        self.assertNotIn("assert_board_repo_paths.py", pypi_doc)
 
     def test_ordered_runbook_bash_blocks_declare_the_fail_fast_contract(self) -> None:
         blocks = re.findall(r"```bash\n(.*?)```", self._runbook_section(), flags=re.DOTALL)

@@ -1105,251 +1105,25 @@ Both provider results must pass. Keep credentials and result prose in private
 local evidence. Record known caps, unknown settlement, stored receipts and
 observed aggregate freshness separately; zero observed usage is not billing.
 
-### 15. Restart the reconciled Board inventory from the release, waiting on each stop
+### 15. Re-bind the release checkout tag (local Board restart retired)
 
-The port 5332 Board must serve the exact v1.4.2 release checkout because its
-pre-release repository path is stale. Assert that checkout first, then stop each
-Board and wait through the bounded Board inventory until its listener is gone
-before starting the replacement, so no start races a dying listener on a fixed
-port.
+The legacy local Board restart step originally run for `v1.4.2` has been
+retired on `main`; current releases use the hosted dashboard
+(<https://codemower.com/app>), fleet diagnostics (`code-mower doctor --fleet`),
+and the read-only Observe MCP server (`code-mower mcp serve`) instead of a
+local Board daemon. Keep the `v1.4.2` checkout tag re-binding below so later
+steps stay anchored to the exact published commit:
 
 ```bash
 set -euo pipefail
-BOARD_5333_REPO="REUSE_PRIVATE_INVENTORIED_SLUG"
-BOARD_5333_REPO_PATH="REUSE_PRIVATE_INVENTORIED_PATH"
 test "$(git -C "$RELEASE_CHECKOUT" rev-parse HEAD)" = "$RELEASE_SHA"
 # The fresh clone predates the tag, so the published tag is fetched into it
 # before its target is asserted against the release commit.
 git -C "$RELEASE_CHECKOUT" fetch --no-tags origin "+refs/tags/v1.4.2:refs/tags/v1.4.2"
 test "$(git -C "$RELEASE_CHECKOUT" rev-list -n 1 v1.4.2)" = "$RELEASE_SHA"
-
-cat >"$RELEASE_ENV/assert_board_repo_paths.py" <<'PY'
-"""Require every Board repository path to be the checkout of its paired slug.
-
-A path paired with another repository's slug would serve that repository's
-history under the wrong name, so each path's git origin is normalized and
-compared. Only the port count is printed; slugs and paths stay in arguments.
-"""
-
-import json
-import re
-import subprocess
-import sys
-
-ORIGIN_PATTERN = re.compile(r"^(?:git@[^:]+:|(?:https?|ssh|git)://[^/]+/)(?P<slug>.+?)(?:\.git)?$")
-
-
-def origin_slug(path: str) -> str:
-    completed = subprocess.run(
-        ["git", "-C", path, "config", "--get", "remote.origin.url"],
-        check=True, capture_output=True, text=True,
-    )
-    match = ORIGIN_PATTERN.match(completed.stdout.strip())
-    if match is None:
-        raise SystemExit("a Board repository path has no recognizable git origin")
-    return match.group("slug").strip().lower()
-
-
-def main() -> None:
-    pairs = []
-    for value in sys.argv[1:]:
-        slug, separator, path = value.partition("=")
-        if not separator or not slug.strip() or not path.strip():
-            raise SystemExit("each argument must be SLUG=PATH")
-        pairs.append((slug.strip().lower(), path.strip()))
-    if not pairs:
-        raise SystemExit("no Board repository pairs supplied")
-    for slug, path in pairs:
-        if origin_slug(path) != slug:
-            raise SystemExit("a Board repository path does not match its paired slug")
-    print(json.dumps({"board_repo_paths": "slug_bound", "pair_count": len(pairs)}))
-
-
-main()
-PY
-"$RELEASE_PYTHON" "$RELEASE_ENV/assert_board_repo_paths.py" \
-  "codemower-ai/code-mower=$RELEASE_CHECKOUT" \
-  "$BOARD_5333_REPO=$BOARD_5333_REPO_PATH"
-
-cat >"$RELEASE_ENV/board_wait.py" <<'PY'
-"""Bounded waits on the Board inventory: gone after a stop, serving after a start.
-
-Serving mode takes `PORT=REPO` arguments and requires each port to serve exactly
-its expected repository as well as healthy 1.4.2 serving/installed versions, so a
-Board that came back on the wrong repository cannot satisfy another port's gate.
-Only ports are printed; the expected slugs stay in the private arguments.
-"""
-
-import json
-import subprocess
-import sys
-import time
-
-DEADLINE_SECONDS = 120
-INTERVAL_SECONDS = 3
-
-
-def inventory() -> list[dict]:
-    completed = subprocess.run(
-        ["code-mower", "board", "list", "--json"],
-        check=True, capture_output=True, text=True,
-    )
-    payload = json.loads(completed.stdout)
-    return [row for row in payload.get("boards") or [] if isinstance(row, dict)]
-
-
-def row_for(port: int) -> dict | None:
-    for row in inventory():
-        if int(row.get("port") or 0) == port:
-            return row
-    return None
-
-
-def serving(row: dict | None, expected_repo: str) -> bool:
-    return bool(
-        row is not None
-        and expected_repo
-        and row.get("repo") == expected_repo
-        and row.get("health") == "ok"
-        and row.get("serving_version") == "1.4.2"
-        and row.get("installed_version") == "1.4.2"
-    )
-
-
-def main() -> None:
-    mode = sys.argv[1]
-    expected: dict[int, str] = {}
-    for value in sys.argv[2:]:
-        port, _, repo = value.partition("=")
-        expected[int(port)] = repo
-    if mode == "serving" and not all(expected.values()):
-        raise SystemExit("serving mode requires PORT=REPO for every port")
-    deadline = time.monotonic() + DEADLINE_SECONDS
-    pending = list(expected)
-    while pending and time.monotonic() < deadline:
-        remaining = []
-        for port in pending:
-            row = row_for(port)
-            if mode == "gone" and row is None:
-                continue
-            if mode == "serving" and serving(row, expected[port]):
-                continue
-            remaining.append(port)
-        pending = remaining
-        if pending:
-            time.sleep(INTERVAL_SECONDS)
-    if pending:
-        raise SystemExit(f"ports still not {mode} within {DEADLINE_SECONDS}s: {pending}")
-    print(json.dumps({"mode": mode, "ports": sorted(expected)}))
-
-
-main()
-PY
-
-test "$(git -C "$RELEASE_CHECKOUT" rev-parse HEAD)" = "$RELEASE_SHA"
-test -z "$(git -C "$RELEASE_CHECKOUT" status --porcelain --untracked-files=all)"
-
-# Each port is restarted by its own observed posture, not a blind stop/serve.
-# #961's managed services refuse `board stop` (status=managed_service, exit
-# nonzero); replacing a managed service with a transient `nohup ... serve`
-# would downgrade its supervision, so a managed port is restarted in place
-# with `board service restart --replace` instead. `board service status`
-# itself exits nonzero for every status except `ok`, so its raw exit code is
-# ignored here and the captured JSON is classified explicitly instead.
-cat >"$RELEASE_ENV/board_service_mode.py" <<'PY'
-"""Classify one port's `board service status` payload, failing closed.
-
-Only an exact `not_installed` with zero matching rows is transient. A
-managed service stays managed through `delayed_health_failed` -- restart is
-what heals a stale binding, not a reason to treat it as unmanaged. Anything
-else (a wrong or missing schema, `unsupported_platform`, more than one
-matching row, a non-object row, a row for another port, or malformed JSON)
-fails the runbook instead of guessing a posture or raising AttributeError on
-an unexpected shape.
-"""
-
-import json
-import sys
-
-BOARD_SERVICE_STATUS_SCHEMA = "code_mower.boardServiceStatus.v1"
-
-
-def main() -> None:
-    port = int(sys.argv[1])
-    try:
-        payload = json.loads(sys.stdin.read())
-    except json.JSONDecodeError:
-        raise SystemExit(f"port {port}: board service status did not return JSON")
-    if not isinstance(payload, dict):
-        raise SystemExit(f"port {port}: board service status payload is not an object")
-    if payload.get("schema") != BOARD_SERVICE_STATUS_SCHEMA:
-        raise SystemExit(f"port {port}: board service status schema is {payload.get('schema')!r}")
-    status = payload.get("status")
-    services = payload.get("services")
-    if status == "not_installed" and services == []:
-        print("transient")
-        return
-    if (
-        status in ("ok", "delayed_health_failed")
-        and isinstance(services, list)
-        and len(services) == 1
-        and isinstance(services[0], dict)
-        and services[0].get("port") == port
-    ):
-        print("managed")
-        return
-    raise SystemExit(f"port {port}: board service status is not a classifiable posture: {payload!r}")
-
-
-main()
-PY
-
-BOARD_5332_STATUS_JSON="$(code-mower board service status --port 5332 --json 2>/dev/null || true)"
-BOARD_5333_STATUS_JSON="$(code-mower board service status --port 5333 --json 2>/dev/null || true)"
-BOARD_5332_MODE="$(printf '%s' "$BOARD_5332_STATUS_JSON" | "$RELEASE_PYTHON" "$RELEASE_ENV/board_service_mode.py" 5332)"
-BOARD_5333_MODE="$(printf '%s' "$BOARD_5333_STATUS_JSON" | "$RELEASE_PYTHON" "$RELEASE_ENV/board_service_mode.py" 5333)"
-
-if [ "$BOARD_5332_MODE" = "managed" ]; then
-  code-mower board service restart --repo codemower-ai/code-mower \
-    --repo-path "$RELEASE_CHECKOUT" --port 5332 --replace --json
-else
-  # A stop selector needs both --repo and --port: a port-only selector could
-  # stop a different repository's listener if the port was reused after
-  # reconciliation moved between checking status and stopping it.
-  code-mower board stop --repo codemower-ai/code-mower --port 5332 --yes --json
-  "$RELEASE_PYTHON" "$RELEASE_ENV/board_wait.py" gone 5332
-  nohup code-mower board serve --repo codemower-ai/code-mower \
-    --repo-path "$RELEASE_CHECKOUT" --host 127.0.0.1 \
-    --port 5332 --record-events >/tmp/code-mower-board-5332.log 2>&1 &
-fi
-
-if [ "$BOARD_5333_MODE" = "managed" ]; then
-  code-mower board service restart --repo "$BOARD_5333_REPO" \
-    --repo-path "$BOARD_5333_REPO_PATH" --port 5333 --replace --json
-else
-  code-mower board stop --repo "$BOARD_5333_REPO" --port 5333 --yes --json
-  "$RELEASE_PYTHON" "$RELEASE_ENV/board_wait.py" gone 5333
-  nohup code-mower board serve --repo "$BOARD_5333_REPO" \
-    --repo-path "$BOARD_5333_REPO_PATH" --host 127.0.0.1 \
-    --port 5333 --record-events >/tmp/code-mower-board-5333.log 2>&1 &
-fi
-
-"$RELEASE_PYTHON" "$RELEASE_ENV/board_wait.py" serving \
-  "5332=codemower-ai/code-mower" "5333=$BOARD_5333_REPO"
-
-# The restart must not silently change a port's supervision posture: a
-# managed service stays managed, and a transient process is never left
-# installed as a managed service it was not before.
-BOARD_5332_STATUS_JSON_AFTER="$(code-mower board service status --port 5332 --json 2>/dev/null || true)"
-BOARD_5333_STATUS_JSON_AFTER="$(code-mower board service status --port 5333 --json 2>/dev/null || true)"
-BOARD_5332_MODE_AFTER="$(printf '%s' "$BOARD_5332_STATUS_JSON_AFTER" | "$RELEASE_PYTHON" "$RELEASE_ENV/board_service_mode.py" 5332)"
-BOARD_5333_MODE_AFTER="$(printf '%s' "$BOARD_5333_STATUS_JSON_AFTER" | "$RELEASE_PYTHON" "$RELEASE_ENV/board_service_mode.py" 5333)"
-test "$BOARD_5332_MODE_AFTER" = "$BOARD_5332_MODE"
-test "$BOARD_5333_MODE_AFTER" = "$BOARD_5333_MODE"
 ```
 
-Do not use raw process kills or Board reset, and never copy private repository
-slugs or paths into public evidence.
+Never copy private repository slugs or paths into public evidence.
 
 ### 16. Dry-run, inspect, then upload metadata-only cloud evidence
 

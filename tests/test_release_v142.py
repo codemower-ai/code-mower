@@ -437,15 +437,18 @@ class BoardRestartBoundaryTests(unittest.TestCase):
         delayed = lifecycle.partition("## Delayed health")[2].partition("## Fail-closed")[0]
         self.assertIn("delayed_health_failed", delayed)
 
-    def test_current_runbook_and_hygiene_use_reconciled_board_heading(self):
+    def test_current_runbook_and_hygiene_retire_local_board_restart(self):
         runbook = _read("docs/pypi-release.md")
         hygiene = _read("tests/test_release_hygiene.py")
         self.assertIn(
-            "### 15. Restart the reconciled Board inventory from the release",
+            "### 15. Re-bind the release checkout tag (local Board restart retired)",
             runbook,
         )
+        self.assertNotIn("code-mower board", runbook)
+        self.assertIn("code-mower doctor --fleet", runbook)
+        self.assertIn("code-mower mcp serve", runbook)
         self.assertIn(
-            'runbook.partition("### 15. Restart the reconciled Board inventory")',
+            "### 15. Re-bind the release checkout tag (local Board restart retired)",
             hygiene,
         )
         for phrase in STALE_BOARD_COUNT_PHRASES:
