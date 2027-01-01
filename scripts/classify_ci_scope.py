@@ -63,7 +63,7 @@ class CIScope(NamedTuple):
 
 
 def _full_run_scope(reason: str) -> CIScope:
-    return CIScope(False, True, True, True, (), reason)
+    return CIScope(False, False, True, True, (), reason)
 
 
 def _bool_str(value: bool) -> str:
@@ -265,10 +265,10 @@ def _classify_code_scope(
     paths: list[str], repo_root: Path | None, *, non_content_paths: frozenset[str] | None = None
 ) -> tuple[bool, bool, bool, tuple[str, ...]]:
     if repo_root is None or any(p in _ALWAYS_FULL_SCOPE_PATHS for p in paths):
-        return True, True, True, ()
+        return False, True, True, ()
     src_root, tests_dir, scripts_dir = repo_root / "src", repo_root / "tests", repo_root / "scripts"
     if not (src_root / "code_mower").is_dir() or not tests_dir.is_dir() or (dynamic_dispatch := _build_dynamic_dispatch(src_root)) is None:
-        return True, True, True, ()
+        return False, True, True, ()
 
     changed_mods, changed_paths, changed_test_stems = set(), frozenset(paths), set()
     release_guard_paths = changed_paths if non_content_paths is None else non_content_paths
@@ -332,11 +332,10 @@ def _classify_code_scope(
                     stack.extend(loaded[0] - visited)
         return False
 
-    board_seeds = [scripts_dir / "qualify_board.py", tests_dir / "board_qualification_fixtures.py", tests_dir / "test_session_current.py", tests_dir / "test_role_eligibility.py", *sorted(p for p in tests_dir.rglob("test_board*.py") if _is_visible_rel(p, tests_dir))]
     rehearsal_seeds = [scripts_dir / "rehearse_release.py", scripts_dir / "fresh_clone_rehearsal.py", scripts_dir / "smoke_easy_mode.py", scripts_dir / "release_candidate.py", scripts_dir / "render_release.py", src_root / "code_mower/__init__.py", src_root / "code_mower/cli.py", src_root / "code_mower/versioning.py"]
     release_required = _load_release_required_paths(repo_root)
     return (
-        has_non_py_code or seeds_affected(board_seeds),
+        False,
         has_non_py_code or seeds_affected([tests_dir / "test_context_graph_lifecycle.py"]),
         has_non_py_code or release_required is None or bool(release_guard_paths & release_required) or seeds_affected(rehearsal_seeds),
         tuple(p for p in ALLOWED_EXCLUDE_TEST_PREFIXES if only_scoped_py and not release_guard_paths and not any(s.startswith(p) for s in changed_test_stems) and not seeds_affected(sorted(f for f in tests_dir.rglob(f"{p}*.py") if _is_visible_rel(f, tests_dir)))),
@@ -402,7 +401,7 @@ def classify_ci_scope(
                 return _full_run_scope("dirty working tree")
             trees = subprocess.check_output(["git", "rev-parse", f"{parents[0]}^{{tree}}", f"{pr_head_sha}^{{tree}}"], cwd=str(resolved_root), text=True).strip().splitlines()
             if len(trees) != 2 or trees[0] != trees[1]:
-                return CIScope(False, True, scope.run_graph_containment, True, scope.exclude_test_prefixes, scope.reason)
+                return CIScope(False, False, scope.run_graph_containment, True, scope.exclude_test_prefixes, scope.reason)
     except (OSError, subprocess.CalledProcessError):
         return _full_run_scope("git inspection failed")
     return scope

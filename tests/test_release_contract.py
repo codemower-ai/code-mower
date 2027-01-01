@@ -1270,8 +1270,6 @@ class ReleaseContractTests(unittest.TestCase):
             {
                 "audit_labeler_lib.py",
                 "builder_lineage.py",
-                "board.py",
-                "board_service.py",
                 "doctor_checks/github_branch.py",
                 "doctor_checks/share_safe.py",
                 "doctor_checks/container.py",
@@ -1323,6 +1321,8 @@ class ReleaseContractTests(unittest.TestCase):
             }.issubset(metadata.required_modules)
         )
         self.assertNotIn("policy_sync.py", metadata.required_modules)
+        self.assertNotIn("board.py", metadata.required_modules)
+        self.assertNotIn("board_service.py", metadata.required_modules)
         self.assertFalse((ROOT / "src/code_mower/policy_sync.py").exists())
         self.assertEqual(release_renderer.render(ROOT, check=True), [])
         self.assertEqual(release_readiness.render_release_readiness(ROOT)["status"], "pass")
