@@ -17,24 +17,14 @@ import sys
 from typing import Any
 from urllib.parse import urlsplit
 
-from . import (
-    agent_requests as ar, audit_publication, config as cm_config, decisions, fleet_exec,
-    mcp_observe_agent_requests as obs_ar, mcp_observe_workspace as ws, policy_spec,
-)
+from . import agent_requests as ar, audit_publication, config as cm_config, decisions, fleet_exec, mcp_observe_agent_requests as obs_ar, mcp_observe_workspace as ws, policy_spec
 
-ACTION_TO_KIND: Mapping[str, str] = {
-    "create": "request", "ack": "ack", "progress": "progress", "respond": "response",
-    "resolve": "resolve", "decline": "decline", "supersede": "supersede", "needs-owner": "needs_owner", "cancel": "cancel",
-}
+ACTION_TO_KIND: Mapping[str, str] = {"create": "request", "ack": "ack", "progress": "progress", "respond": "response", "resolve": "resolve", "decline": "decline", "supersede": "supersede", "needs-owner": "needs_owner", "cancel": "cancel"}
 MAX_COMMENT_PAGES, _ROUNDTRIP_AUTHOR, _GH_TIMEOUT = 10, "code-mower-selfcheck", 30.0
 _SPEC_STR_FIELDS = ("repo", "target_type", "verb", "from_agent", "to_agent", "to_vendor_family", "request_id", "head_sha", "resolved_head_sha", "decision_ref", "handoff_ref", "summary", "message", "created_at")
 _TEXT_SECRET_FIELDS = frozenset({"decision_ref", "handoff_ref", "summary", "message"})
-_EXTRA_CRED_RE = re.compile(
-    r"(?:\bBasic\s+[A-Za-z0-9._+/=-]{8,}|\b[A-Za-z0-9_]*(?:api_key|token|secret|password|passwd|credential)\s*[:=]\s*\S{6,}|"
-    r"\bsk_(?:live|test)_[A-Za-z0-9_-]{12,}|\bglpat-[A-Za-z0-9_-]{12,}|\bnpm_[A-Za-z0-9_]{12,}|\bpypi-[A-Za-z0-9_-]{16,}|"
-    r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})",
-    re.IGNORECASE,
-)
+_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z", re.IGNORECASE)
+_EXTRA_CRED_RE = re.compile(r"(?:\bBasic\s+[A-Za-z0-9._+/=-]{8,}|\b[A-Za-z0-9_]*(?:api_key|token|secret|password|passwd|credential)['\"]?\s*[:=]\s*['\"]?[^\s'\",}]{6,}|\bsk_(?:live|test)_[A-Za-z0-9_-]{12,}|\bglpat-[A-Za-z0-9_-]{12,}|\bnpm_[A-Za-z0-9_]{12,}|\bpypi-[A-Za-z0-9_-]{16,}|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})", re.IGNORECASE)
 CommentFetcher, ThreadFetcher = Callable[[str, int], Sequence[Mapping[str, Any]]], Callable[[str, int], Mapping[str, Any]]
 CommentPoster, ActorFetcher = Callable[[str, int, str], Mapping[str, Any]], Callable[[], str]
 
@@ -77,7 +67,7 @@ def _has_secret_or_path(text: str) -> bool:
         return True
     for tok in text.split():
         bare = tok.strip("`.,;:(){}<>\"'")
-        if not bare or ar._SHA40_RE.fullmatch(bare):
+        if not bare or ar._SHA40_RE.fullmatch(bare) or _UUID_RE.fullmatch(bare):
             continue
         if "://" in bare:
             try:
@@ -195,8 +185,7 @@ def _gh_fetch_thread(repo: str, number: int) -> dict[str, Any]:
     cur_head: str | None = None
     if target_type == "pr":
         pr_obj = _gh_json(["--method", "GET", f"repos/{repo}/pulls/{number}"])
-        raw_head = pr_obj["head"].get("sha") if isinstance(pr_obj, Mapping) and isinstance(pr_obj.get("head"), Mapping) else None
-        cur_head, head_ok = ar._norm_sha40(raw_head, required=True)
+        cur_head, head_ok = ar._norm_sha40(pr_obj["head"].get("sha") if isinstance(pr_obj, Mapping) and isinstance(pr_obj.get("head"), Mapping) else None, required=True)
         if not head_ok:
             raise RuntimeError("unexpected pull request head SHA from GitHub API")
     return {"target_type": target_type, "comments": comments, "current_head_sha": cur_head}
@@ -239,9 +228,9 @@ def build_agent_request_envelope(spec: AgentRequestSpec, *, fleet_config: Path |
     _fail_if(spec.request_id is None and spec.action != "create", "missing_request_id", f"--request-id is required for action {spec.action!r}")
     clean_rid = f"req_{secrets.token_hex(6)}" if spec.request_id is None else ar._clean_ident(spec.request_id, ar._SAFE_REQUEST_ID_RE)
     clean_from, clean_to = ar._clean_ident(spec.from_agent, ar._SAFE_AGENT_ID_RE, lower=True), ar._clean_ident(spec.to_agent, ar._SAFE_AGENT_ID_RE, lower=True)
-    _fail_if(clean_rid is None, "invalid_request_id", "request_id failed strict identifier validation")
-    _fail_if(clean_from is None, "invalid_from_agent", "from_agent failed strict identifier validation")
-    if clean_to is None:
+    _fail_if(clean_rid is None or _has_secret_or_path(clean_rid), "invalid_request_id", "request_id failed strict identifier validation")
+    _fail_if(clean_from is None or _has_secret_or_path(clean_from), "invalid_from_agent", "from_agent failed strict identifier validation")
+    if clean_to is None or _has_secret_or_path(clean_to):
         raise AgentRequestCliError("invalid_to_agent", "to_agent failed strict identifier validation")
 
     agents_map, registry = _load_agents_and_registry(fleet_config=fleet_config, agents=agents)
@@ -364,7 +353,7 @@ def run_agent_request(
                 if not parsed.records or parsed.records[0].dedup_key != record.dedup_key:
                     continue
                 ex = parsed.records[0]
-                if record.kind in {"cancel", "supersede"} and (ex.from_agent, ex.verb, ex.to_vendor_family) != (record.from_agent, record.verb, record.to_vendor_family):
+                if record.kind != "request" and (ex.from_agent, ex.verb, ex.to_vendor_family) != (record.from_agent, record.verb, record.to_vendor_family):
                     continue
                 if _canonical_raw_sig(raw_obj, item_prose) != cand_sig:
                     return _base_result(record, comment_body, status="conflicting_duplicate", applied=False, idempotent_noop=False, existing_comment_id=item.get("id"), existing_comment_url=item.get("html_url"))
@@ -374,8 +363,9 @@ def run_agent_request(
             return _base_result(record, comment_body, status="already_posted", applied=False, idempotent_noop=True, comment_id=matching_comment.get("id"), comment_url=matching_comment.get("html_url"))
         if record.kind == "response":
             cur = ar.reconstruct_agent_requests(existing_items, repo=record.repo, target_type=record.target.type, target_number=record.target.number, current_head_sha=live_head_sha, trusted_authors=trusted_set, agents=agents_map or None).by_id(record.request_id)
-            ok_resp = cur is not None and cur.state not in ar.TERMINAL_STATES and (cur.revision, cur.verb, cur.from_agent, cur.to_agent, cur.to_vendor_family) == (record.revision, record.verb, record.from_agent, record.to_agent, record.to_vendor_family)
-            _fail_if(not ok_resp, "missing_request", "cannot post 'response' without an active matching 'request' on this thread", request_id=rid)
+            sha_ok = cur is not None and (record.verb not in ar.HEAD_SHA_REQUIRED_VERBS or (cur.target.head_sha == record.target.head_sha and live_head_sha is not None and (record.resolved_head_sha == live_head_sha if record.verb == "fix" else record.target.head_sha == live_head_sha)))
+            ok_resp = cur is not None and any(r.kind == "request" for r in cur.records) and cur.state not in ar.TERMINAL_STATES and sha_ok and (cur.revision, cur.verb, cur.from_agent, cur.to_agent, cur.to_vendor_family) == (record.revision, record.verb, record.from_agent, record.to_agent, record.to_vendor_family)
+            _fail_if(not ok_resp, "missing_request", "cannot post 'response' without an active matching 'request' and valid live head", request_id=rid)
         elif record.kind == "resolve":
             sim_item = {"id": 2**52, "user": {"login": eff_actor or sorted(trusted_set)[0]}, "body": comment_body, "created_at": "9999-12-31T23:59:59Z"}
             after = ar.reconstruct_agent_requests([*existing_items, sim_item], repo=record.repo, target_type=record.target.type, target_number=record.target.number, current_head_sha=live_head_sha, trusted_authors=trusted_set, agents=agents_map or None).by_id(record.request_id)

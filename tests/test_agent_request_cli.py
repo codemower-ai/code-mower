@@ -94,14 +94,12 @@ class AgentRequestCliTests(unittest.TestCase):
                 self._assert_cli_err(reason, lambda kw=kw: cli_mod.run_agent_request(_spec(number=42, **kw)))
 
         self.assertIn(SHA_B, cli_mod.run_agent_request(_spec(action="respond", number=42, target_type="pr", verb="fix", request_id="req_fix1", head_sha=SHA_A, resolved_head_sha=SHA_B))["comment_body"])
-        # Resolve validates against live PR head SHA (rejects stale or unknown live head).
-        fix_thread = [
-            {"id": 1, "user": {"login": "owner"}, "body": cli_mod.run_agent_request(_spec(number=42, target_type="pr", verb="fix", request_id="req_fix1", head_sha=SHA_A))["comment_body"]},
-            {"id": 2, "user": {"login": "owner"}, "body": cli_mod.run_agent_request(_spec(action="respond", number=42, target_type="pr", verb="fix", request_id="req_fix1", head_sha=SHA_A, resolved_head_sha=SHA_B))["comment_body"]},
-        ]
-        self._assert_cli_err("missing_response", lambda: cli_mod.run_agent_request(_spec(action="resolve", number=42, target_type="pr", verb="fix", request_id="req_fix1", head_sha=SHA_A, resolved_head_sha=SHA_B), apply=True, current_actor="owner", fetch_thread=lambda *_: {"target_type": "pr", "comments": fix_thread, "current_head_sha": SHA_A}, post_comment=mock.Mock()))
-        res_ok = cli_mod.run_agent_request(_spec(action="resolve", number=42, target_type="pr", verb="fix", request_id="req_fix1", head_sha=SHA_A), apply=True, current_actor="owner", fetch_thread=lambda *_: {"target_type": "pr", "comments": fix_thread, "current_head_sha": SHA_B}, post_comment=lambda *_: {"id": 3, "html_url": "https://github.com/owner/app/issues/42#issuecomment-3"})
-        self.assertEqual(res_ok["status"], "posted")
+        # Resolve & respond validate against live PR head SHA (reject stale live head; accept matching live head).
+        fix_req = {"id": 1, "user": {"login": "owner"}, "body": cli_mod.run_agent_request(_spec(number=42, target_type="pr", verb="fix", request_id="req_fix1", head_sha=SHA_A))["comment_body"]}
+        fix_resp = {"id": 2, "user": {"login": "owner"}, "body": cli_mod.run_agent_request(_spec(action="respond", number=42, target_type="pr", verb="fix", request_id="req_fix1", head_sha=SHA_A, resolved_head_sha=SHA_B))["comment_body"]}
+        self._assert_cli_err("missing_request", lambda: cli_mod.run_agent_request(_spec(action="respond", number=42, target_type="pr", verb="fix", request_id="req_fix1", head_sha=SHA_A, resolved_head_sha=SHA_B), apply=True, current_actor="owner", fetch_thread=lambda *_: {"target_type": "pr", "comments": [fix_req], "current_head_sha": SHA_A}, post_comment=mock.Mock()))
+        self._assert_cli_err("missing_response", lambda: cli_mod.run_agent_request(_spec(action="resolve", number=42, target_type="pr", verb="fix", request_id="req_fix1", head_sha=SHA_A, resolved_head_sha=SHA_B), apply=True, current_actor="owner", fetch_thread=lambda *_: {"target_type": "pr", "comments": [fix_req, fix_resp], "current_head_sha": SHA_A}, post_comment=mock.Mock()))
+        self.assertEqual(cli_mod.run_agent_request(_spec(action="resolve", number=42, target_type="pr", verb="fix", request_id="req_fix1", head_sha=SHA_A), apply=True, current_actor="owner", fetch_thread=lambda *_: {"target_type": "pr", "comments": [fix_req, fix_resp], "current_head_sha": SHA_B}, post_comment=lambda *_: {"id": 3, "html_url": "https://github.com/owner/app/issues/42#issuecomment-3"})["status"], "posted")
         self._assert_cli_err("target_type_mismatch", lambda: cli_mod.run_agent_request(_spec(number=42, target_type="issue"), apply=True, current_actor="owner", fetch_thread=lambda *_: {"target_type": "pr", "comments": []}, post_comment=mock.Mock()))
 
         with mock.patch.object(cli_mod, "_gh_json", side_effect=[{"number": 108, "comments": 5, "body": ""}, [{"id": 1, "body": "x"}]]), self.assertRaisesRegex(RuntimeError, "incomplete comment history"):
@@ -137,10 +135,11 @@ class AgentRequestCliTests(unittest.TestCase):
             ({"message": "bad --> marker"}, "embedded_html_comment_delimiter"),
             ({"summary": "token ghp_1234567890abcdefghij1234567890abcdef"}, "redacted_secret_or_path"),
             ({"summary": "Authorization: Basic dXNlcjpwYXNz"}, "redacted_secret_or_path"),
-            ({"summary": "password=supersecret123"}, "redacted_secret_or_path"),
+            ({"summary": '{"password": "supersecret123"}'}, "redacted_secret_or_path"),
             ({"message": "path /opt/dev/secret.txt"}, "redacted_secret_or_path"),
             ({"summary": "x" * 4200}, "payload_too_large"),
-            ({"request_id": "ghp_1234567890abcdefghij1234567890abcdef"}, "invalid_request_id"),
+            ({"request_id": "sk_live_abcdefghijkl1234"}, "invalid_request_id"),
+            ({"from_agent": "sk_live_abcdefghijkl1234"}, "invalid_from_agent"),
             ({"repo": " owner/app "}, "invalid_repo"),
         ):
             with self.subTest(reason=reason):
