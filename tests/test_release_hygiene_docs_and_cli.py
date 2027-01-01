@@ -44,6 +44,7 @@ class ReleaseHygieneDocsAndCliTests(_ReleaseHygieneBase):
             tuple(code_mower_cli.COMMAND_HANDLERS),
             (
                 "agent",
+                "agent-request",
                 "antigravity-cli",
                 "app",
                 "audit-findings",

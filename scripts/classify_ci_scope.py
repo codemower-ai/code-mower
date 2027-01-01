@@ -32,6 +32,7 @@ _STATIC_DYNAMIC_DISPATCH = {
 }
 _LAZY_BOUNDARY_EDGES: dict[str, frozenset[str]] = {
     "code_mower.cli": frozenset({
+        "code_mower.agent_request_cli",
         "code_mower.app_create",
         "code_mower.devin_cli_audit_pr", "code_mower.doctor_fleet",
         "code_mower.fleet_health_checks", "code_mower.fleet_heartbeat",
