@@ -24,7 +24,7 @@ MAX_COMMENT_PAGES, _ROUNDTRIP_AUTHOR, _GH_TIMEOUT = 10, "code-mower-selfcheck", 
 _SPEC_STR_FIELDS = ("repo", "target_type", "verb", "from_agent", "to_agent", "to_vendor_family", "request_id", "head_sha", "resolved_head_sha", "decision_ref", "handoff_ref", "summary", "message", "created_at")
 _TEXT_SECRET_FIELDS = frozenset({"decision_ref", "handoff_ref", "summary", "message"})
 _UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z", re.IGNORECASE)
-_EXTRA_CRED_RE = re.compile(r"(?:\bBasic\s+[A-Za-z0-9._+/=-]{8,}|\b[A-Za-z0-9_]*(?:api_key|token|secret|password|passwd|credential)['\"]?\s*[:=]\s*['\"]?[^\s'\",}]{6,}|\bsk_(?:live|test)_[A-Za-z0-9_-]{12,}|\bglpat-[A-Za-z0-9_-]{12,}|\bnpm_[A-Za-z0-9_]{12,}|\bpypi-[A-Za-z0-9_-]{16,}|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})", re.IGNORECASE)
+_EXTRA_CRED_RE = re.compile(r"(?:\bBasic\s+[A-Za-z0-9._+/=-]{8,}|\b[A-Za-z0-9_-]*(?:api[_-]?key|token|secret|password|passwd|credential|authorization)['\"]?\s*[:=]\s*['\"]?(?:(?:Bearer|Token|Basic|ApiKey)\s+)?[^\s'\",}]{6,}|\bsk_(?:live|test)_[A-Za-z0-9_-]{12,}|\bglpat-[A-Za-z0-9_-]{12,}|\bnpm_[A-Za-z0-9_]{12,}|\bpypi-[A-Za-z0-9_-]{16,}|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})", re.IGNORECASE)
 CommentFetcher, ThreadFetcher = Callable[[str, int], Sequence[Mapping[str, Any]]], Callable[[str, int], Mapping[str, Any]]
 CommentPoster, ActorFetcher = Callable[[str, int, str], Mapping[str, Any]], Callable[[], str]
 
@@ -181,7 +181,7 @@ def _gh_fetch_thread(repo: str, number: int) -> dict[str, Any]:
     if (body := issue.get("body")) is not None and not isinstance(body, str):
         raise RuntimeError("malformed issue body from GitHub API")
     if isinstance(body, str) and ar.MARKER_BASE_PREFIX in body:
-        comments.insert(0, {"id": f"body:{number}", "user": issue.get("user"), "body": body, "html_url": issue.get("html_url"), "created_at": issue.get("created_at")})
+        comments.insert(0, {"id": 0, "user": issue.get("user"), "body": body, "html_url": issue.get("html_url"), "created_at": issue.get("created_at")})
     cur_head: str | None = None
     if target_type == "pr":
         pr_obj = _gh_json(["--method", "GET", f"repos/{repo}/pulls/{number}"])
@@ -361,11 +361,13 @@ def run_agent_request(
 
         if matching_comment is not None:
             return _base_result(record, comment_body, status="already_posted", applied=False, idempotent_noop=True, comment_id=matching_comment.get("id"), comment_url=matching_comment.get("html_url"))
-        if record.kind == "response":
+        if record.kind == "request" and record.verb == "verify" and record.target.type == "pr":
+            _fail_if(live_head_sha is None or record.target.head_sha != live_head_sha, "stale_head_sha", "verify on a PR requires --head-sha matching live PR head", request_id=rid)
+        elif record.kind in {"ack", "progress", "response", "decline", "needs_owner", "cancel"}:
             cur = ar.reconstruct_agent_requests(existing_items, repo=record.repo, target_type=record.target.type, target_number=record.target.number, current_head_sha=live_head_sha, trusted_authors=trusted_set, agents=agents_map or None).by_id(record.request_id)
-            sha_ok = cur is not None and (record.verb not in ar.HEAD_SHA_REQUIRED_VERBS or (cur.target.head_sha == record.target.head_sha and live_head_sha is not None and (record.resolved_head_sha == live_head_sha if record.verb == "fix" else record.target.head_sha == live_head_sha)))
-            ok_resp = cur is not None and any(r.kind == "request" for r in cur.records) and cur.state not in ar.TERMINAL_STATES and sha_ok and (cur.revision, cur.verb, cur.from_agent, cur.to_agent, cur.to_vendor_family) == (record.revision, record.verb, record.from_agent, record.to_agent, record.to_vendor_family)
-            _fail_if(not ok_resp, "missing_request", "cannot post 'response' without an active matching 'request' and valid live head", request_id=rid)
+            sha_ok = cur is not None and (record.verb not in ar.HEAD_SHA_REQUIRED_VERBS or (cur.target.head_sha == record.target.head_sha and (record.kind != "response" or (live_head_sha is not None and (record.resolved_head_sha == live_head_sha if record.verb == "fix" else record.target.head_sha == live_head_sha)))))
+            ok_comp = cur is not None and any(r.kind == "request" for r in cur.records) and cur.state not in ar.TERMINAL_STATES and not (record.kind in {"ack", "progress"} and cur.state == "needs_owner") and sha_ok and (cur.revision, cur.verb, cur.from_agent, cur.to_agent, cur.to_vendor_family) == (record.revision, record.verb, record.from_agent, record.to_agent, record.to_vendor_family)
+            _fail_if(not ok_comp, "missing_request", f"cannot post {record.kind!r} without an active matching 'request' on this thread", request_id=rid)
         elif record.kind == "resolve":
             sim_item = {"id": 2**52, "user": {"login": eff_actor or sorted(trusted_set)[0]}, "body": comment_body, "created_at": "9999-12-31T23:59:59Z"}
             after = ar.reconstruct_agent_requests([*existing_items, sim_item], repo=record.repo, target_type=record.target.type, target_number=record.target.number, current_head_sha=live_head_sha, trusted_authors=trusted_set, agents=agents_map or None).by_id(record.request_id)
