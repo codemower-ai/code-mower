@@ -16,7 +16,7 @@ import threading
 import time
 from typing import Any
 
-from . import fleet_exec
+from . import fleet_exec, vendor_families
 from .mcp_observe_workspace import (
     DEFAULT_GIT_TIMEOUT, MAX_GIT_STDOUT_BYTES, MCP_OBSERVE_SCHEMA_VERSION,
     CloneEntry, _find_git_root_pure, _read_regular_file_bytes, _resolve_git_pointer,
@@ -33,7 +33,16 @@ _RESERVED_AT_RE = re.compile(r"^CODE_MOWER_RESERVED_AT\s*:\s*(.+?)\s*$", re.IGNO
 _REFLOG_UNIX_RE = re.compile(r"@\{(\d+)\}\Z")
 _SHA40_RE = re.compile(r"^[0-9a-f]{40}\Z")
 _UNSAFE_REF_TOKENS: tuple[str, ...] = ("..", "\x00", "~", "^", ":", "?", "*", "[", "\\", "@{")
+_CANONICAL_CLAIM_VENDORS: frozenset[str] = frozenset({
+    *(provider for provider, _ in vendor_families.PREFLIGHT_PROVIDERS.values()),
+    "grok-bot",
+})
 OpenPrsFetcher = Callable[[str], Sequence[Mapping[str, Any]]]
+
+
+def _extract_vendor_task_id(branch_name: str) -> str | None:
+    prefix, sep, task_id = branch_name.partition("/")
+    return task_id if (sep and task_id and prefix in _CANONICAL_CLAIM_VENDORS) else None
 
 
 def _is_safe_ref(ref: str) -> bool:
@@ -1011,13 +1020,21 @@ def collect_work_in_progress(*, repo: str | None = None, repos: Sequence[str] | 
                 if clone_scanned_any:
                     total_partially_scanned += 1
 
-        # Suppress remote stale warnings when any clone has active local/dirty work on the same branch.
+        # Suppress remote stale warnings when any clone has active local/dirty work on the same branch,
+        # and suppress cm-claim/<task-id> stale warnings when a paired <vendor>/<task-id> has active work or an open PR.
+        active_claimed_task_ids = {
+            tid
+            for branch in (*active_repo_branches, *pr_branches)
+            if (tid := _extract_vendor_task_id(branch)) is not None
+        }
         for r_entry in remote_out:
             raw_name = r_entry.pop("_branch_raw", "")
-            if raw_name in active_repo_branches:
+            if raw_name in active_repo_branches or (raw_name.startswith("cm-claim/") and raw_name[len("cm-claim/"):] in active_claimed_task_ids):
                 r_entry["stale_reservation_warning"] = False
         for l_entry in local_out:
-            l_entry.pop("_branch_raw", None)
+            raw_name = l_entry.pop("_branch_raw", "")
+            if raw_name.startswith("cm-claim/") and raw_name[len("cm-claim/"):] in active_claimed_task_ids:
+                l_entry["stale_reservation_warning"] = False
 
         repo_reports.append({"repo": slug, "worktrees": worktrees_out, "local_branches": local_out, "remote_branches": remote_out, "open_prs": prs_out})
 
