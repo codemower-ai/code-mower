@@ -229,9 +229,6 @@ def _post_merge_runbook_markers(release_tag: str, package_index_spec: str) -> tu
         "--required-providers claude,codex",
         f'git -C "$RELEASE_CHECKOUT" fetch --no-tags origin "+refs/tags/{release_tag}:refs/tags/{release_tag}"',
         "code-mower release campaign upload --release-tag",
-        "code-mower cloud board-snapshot",
-        "code-mower cloud upload",
-        "--dry-run --json",
     )
 
 
@@ -420,7 +417,7 @@ def _post_merge_runbook_assertions(version: str, release_tag: str) -> tuple[str,
         'if statuses.get("bundle") != "warn":',
         'if raw_failures or raw_failures != report.get("failures"):',
         'raise SystemExit(f"cloud service readiness is not a pass: {problems}")',
-        # Both metadata-only uploads are previewed, accepted, applied, and
+        # Campaign metadata-only upload is previewed, accepted, applied, and
         # correlated. The preview verdict is a required file, so the applied
         # mutation cannot run on an unvalidated payload.
         '--team-id "$CODE_MOWER_CLOUD_TEAM_ID" --yes --json',
@@ -428,19 +425,12 @@ def _post_merge_runbook_assertions(version: str, release_tag: str) -> tuple[str,
         'raise SystemExit(f"campaign upload preview is not an acceptable payload: {problems}")',
         '"campaign_preview": "accepted",',
         'grep -q \'"campaign_preview": "accepted"\' "$CLOUD_DIR/campaign-preflight.json"',
-        '>"$CLOUD_DIR/board-preflight.json"',
-        'raise SystemExit(f"board snapshot preview is not an acceptable payload: {problems}")',
-        '"board_preview": "accepted",',
-        'grep -q \'"board_preview": "accepted"\' "$CLOUD_DIR/board-preflight.json"',
         # Every preview and applied producer must name the endpoint the probe
         # actually reached, so a re-resolved install profile cannot be accepted.
         'probed_endpoint = str(load("doctor.json").get("endpoint") or "")',
         'problems.append("the probed cloud endpoint was not recorded")',
         'problems.append("campaign upload preview does not target the probed service")',
         'problems.append("campaign applied upload does not target the probed service")',
-        'problems.append("board snapshot preview does not target the probed service")',
-        'problems.append("board upload preview does not target the probed service")',
-        'problems.append("board applied upload does not target the probed service")',
         'CAMPAIGN_UPLOAD_SCHEMA = "code_mower.releaseCampaignUpload.v1"',
         'if payload.get("schema") != CAMPAIGN_UPLOAD_SCHEMA:',
         'if payload.get("mode") != "release-campaign-upload":',
@@ -450,89 +440,13 @@ def _post_merge_runbook_assertions(version: str, release_tag: str) -> tuple[str,
         "if len(ids) != 2 or len(set(ids)) != 2 or not all(ids):",
         'if preview_upload.get("event_types") != {"adoption_run": 2}:',
         'if preview.get("status") != "dry_run" or preview.get("would_upload") is not False:',
-        'if preview.get("requires_yes") is not True:',
+        'if preview.get("requires_yes") is not True or preview_upload.get("requires_yes") is not True:',
         'if preview_upload.get("report_count") != 0:',
         'if applied.get("requires_yes") is not False:',
         'if not 200 <= int(applied_upload.get("status") or 0) < 300:',
         'if [str(value) for value in applied.get("event_ids") or []] != preview_events:',
         'if applied.get("counts") != preview.get("counts"):',
         'raise SystemExit(f"campaign metadata upload is not a verified gate: {problems}")',
-        '--install-id "$CODE_MOWER_INSTALL_ID" --yes --json',
-        'BUNDLE_SCHEMA = "code_mower.cloudBenchmarkBundle.v1"',
-        'EXPECTED_REPO_SLUG = "codemower-ai/code-mower"',
-        'if snapshot.get("mode") != "cloud-board-snapshot" or snapshot.get("status") != "dry_run":',
-        'if snapshot.get("repo_slug") != EXPECTED_REPO_SLUG:',
-        'if snapshot.get("event_count") != 1:',
-        'if export.get("event_types") != EXPECTED_EVENT_TYPES or export.get("included_reports"):',
-        'if manifest.get("schema") != BUNDLE_SCHEMA:',
-        # The bundle and its single event name the release repository too, so a
-        # truthful summary cannot cover evidence from another repository.
-        'if manifest.get("repo_slug") != EXPECTED_REPO_SLUG:',
-        'if event.get("repo_slug") != EXPECTED_REPO_SLUG:',
-        'if event_types != ["board_snapshot"] or len(events) != 1:',
-        # Malformed rows are reported, never filtered, so one valid event plus
-        # anything else cannot look like a single-event bundle.
-        'problems.append("board bundle does not carry exactly one structured event")',
-        'if manifest.get("included_reports"):',
-        'if event.get("schema") != EVENT_SCHEMA or not str(event.get("event_id") or ""):',
-        'if dimensions.get("snapshot_schema") != SNAPSHOT_SCHEMA:',
-        'if preview.get("event_count") != len(events) or preview.get("event_count") != 1:',
-        # Generic `cloud upload --dry-run` emits no event-type map, so exact
-        # event types come from the digest-bound manifest instead.
-        'if event_type_counts != EXPECTED_EVENT_TYPES:',
-        'if not 200 <= int(applied.get("status") or 0) < 300:',
-        # The Board snapshot reads a checkout, and its event carries no commit
-        # or dirty-state field, so the checkout is re-bound immediately before.
-        'test -z "$(git -C "$RELEASE_CHECKOUT" status --porcelain --untracked-files=all)"',
-        # The Board snapshot's own nested cloud doctor must be healthy on its
-        # raw rows; only the producer's skipped service probe is tolerated.
-        'snapshot_doctor = snapshot.get("doctor")',
-        'if snapshot_doctor.get("mode") != "cloud-doctor":',
-        'if snapshot_doctor.get("status") != "pass":',
-        'SNAPSHOT_DOCTOR_PASSING = ("endpoint", "token", "bundle", "model-provenance")',
-        'SNAPSHOT_DOCTOR_CHECKS = frozenset(SNAPSHOT_DOCTOR_PASSING) | {"service"}',
-        'problems.append("board snapshot doctor does not target the probed service")',
-        'problems.append(f"board snapshot doctor check {name!r} appears more than once")',
-        'problems.append(f"board snapshot doctor reported unexpected checks {unexpected_doctor}")',
-        'problems.append(f"board snapshot doctor is missing checks {missing_doctor}")',
-        'f"board snapshot doctor {name} check is {doctor_statuses.get(name)!r}"',
-        'if doctor_statuses.get("service") != "skip":',
-        'if doctor_failures or doctor_failures != snapshot_doctor.get("failures"):',
-        # Generic cloud upload returns no event identifiers, so the applied
-        # upload is bound to the previewed bundle by digest, and the bundle is
-        # hashed on both sides of the preview command too.
-        '>"$CLOUD_DIR/board-bundle-before-preview.sha256"',
-        '>"$CLOUD_DIR/board-bundle-after-preview.sha256"',
-        'before_preview = digest_of(cloud_dir / "board-bundle-before-preview.sha256")',
-        'after_preview = digest_of(cloud_dir / "board-bundle-after-preview.sha256")',
-        'previewed_digest = hashlib.sha256(manifest_path.read_bytes()).hexdigest()',
-        'if before_preview != after_preview or previewed_digest != before_preview:',
-        'problems.append("board bundle changed while the preview was generated")',
-        '"previewed_digest": previewed_digest,',
-        '>"$CLOUD_DIR/board-bundle-before-apply.sha256"',
-        '>"$CLOUD_DIR/board-bundle-after-apply.sha256"',
-        'before_digest = digest_of(cloud_dir / "board-bundle-before-apply.sha256")',
-        'after_digest = digest_of(cloud_dir / "board-bundle-after-apply.sha256")',
-        'current_digest = hashlib.sha256(manifest_path.read_bytes()).hexdigest()',
-        'problems.append("the previewed board bundle identity was not retained")',
-        "or current_digest != previewed_digest",
-        'problems.append("board bundle changed between the preview and the applied upload")',
-        # External hashes cannot see an A-B-A substitution inside a producer, so
-        # the snapshot and both upload phases report the exact manifest bytes
-        # and events they acted on, and those reports must be identical.
-        'UPLOAD_IDENTITY_SCHEMA = "code_mower.cloudUploadIdentity.v1"',
-        '"manifest_sha256": previewed_digest,',
-        '"event_ids": [str(event.get("event_id") or "")],',
-        'problems.append("board snapshot does not report the inspected manifest identity")',
-        'problems.append("board upload preview does not report the inspected manifest identity")',
-        'problems.append("board applied upload does not report the previewed manifest identity")',
-        '"previewed_identity": expected_identity,',
-        # The snapshot producer is required to collect from the exact clean
-        # release checkout and to report the commit it read.
-        '--require-head-sha "$RELEASE_SHA" --require-clean',
-        'problems.append("board snapshot was not collected from the exact clean release checkout")',
-        'problems.append("board event does not carry the release checkout provenance")',
-        'raise SystemExit(f"board snapshot upload is not a verified gate: {problems}")',
     )
     return tuple(
         marker.replace("{release_tag}", release_tag).replace(
@@ -571,61 +485,7 @@ def _post_merge_runbook_gate_orders() -> tuple[tuple[str, tuple[str, ...]], ...]
                 'raise SystemExit(f"campaign metadata upload is not a verified gate: {problems}")',
             ),
         ),
-        (
-            "board-preflight-before-apply",
-            (
-                'test -z "$(git -C "$RELEASE_CHECKOUT" status --porcelain --untracked-files=all)"',
-                "code-mower cloud board-snapshot",
-                '>"$CLOUD_DIR/board-bundle-before-preview.sha256"',
-                '--dry-run --json \\\n  >"$CLOUD_DIR/board-preview.json"',
-                '>"$CLOUD_DIR/board-bundle-after-preview.sha256"',
-                'raise SystemExit(f"board snapshot preview is not an acceptable payload: {problems}")',
-                'grep -q \'"board_preview": "accepted"\' "$CLOUD_DIR/board-preflight.json"',
-                '>"$CLOUD_DIR/board-bundle-before-apply.sha256"',
-                '--install-id "$CODE_MOWER_INSTALL_ID" --yes --json',
-                '>"$CLOUD_DIR/board-bundle-after-apply.sha256"',
-                'raise SystemExit(f"board snapshot upload is not a verified gate: {problems}")',
-            ),
-        ),
     )
-
-
-BOARD_SNAPSHOT_COMMAND = "code-mower cloud board-snapshot"
-BOARD_SNAPSHOT_BINDING_ASSERTIONS = (
-    'test "$(git -C "$RELEASE_CHECKOUT" rev-parse HEAD)" = "$RELEASE_SHA"',
-    'test -z "$(git -C "$RELEASE_CHECKOUT" status --porcelain --untracked-files=all)"',
-)
-# The snapshot command is invoked with the ambient cloud token and endpoint
-# excluded; that prefix is part of the same command, not an intervening step.
-CLOUD_ENV_ISOLATION_PREFIX = (
-    "env -u CODE_MOWER_CLOUD_TOKEN -u CODE_MOWER_CLOUD_ENDPOINT \\"
-)
-
-
-def _board_snapshot_binding_problems(runbook_doc: str) -> list[str]:
-    """Require the checkout re-binding immediately before the Board snapshot.
-
-    The snapshot event carries no commit or dirty-state field, so an assertion
-    made earlier in the runbook cannot speak for a checkout that moved since.
-    Both assertions must be the last commands before the snapshot runs.
-    """
-
-    start = runbook_doc.find(BOARD_SNAPSHOT_COMMAND)
-    if start < 0:
-        return [f"{BOARD_SNAPSHOT_COMMAND} is missing"]
-    preceding = [
-        line.strip()
-        for line in runbook_doc[:start].splitlines()
-        if line.strip()
-        and not line.strip().startswith("#")
-        and line.strip() != CLOUD_ENV_ISOLATION_PREFIX
-    ]
-    if preceding[-2:] != list(BOARD_SNAPSHOT_BINDING_ASSERTIONS):
-        return [
-            "the release checkout is not re-bound immediately before "
-            f"{BOARD_SNAPSHOT_COMMAND}"
-        ]
-    return []
 
 
 def _release_create_binding_problems(runbook_doc: str, release_tag: str | None = None) -> list[str]:
@@ -1489,7 +1349,6 @@ def render_release_readiness(repo_path: Path) -> dict[str, Any]:
     )
     gate_order_problems = (
         _post_merge_gate_order_problems(runbook_doc)
-        + _board_snapshot_binding_problems(runbook_doc)
         + _release_create_binding_problems(runbook_doc, release_tag)
         + _post_merge_fail_fast_problems(runbook_doc)
         + _post_merge_variable_flow_problems(runbook_doc)
