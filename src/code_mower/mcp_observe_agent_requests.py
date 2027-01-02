@@ -28,7 +28,14 @@ _VALID_CHECK_RUN_STATUSES = _PENDING_CHECK_STATUSES | frozenset({"completed"})
 _VALID_CHECK_RUN_CONCLUSIONS = _FAILING_CHECK_CONCLUSIONS | frozenset({"success", "neutral", "skipped", "stale"})
 _VALID_STATUS_STATES = frozenset({"pending", "failure", "error", "success"})
 _GATE_CONTEXTS, _GATE_CONTEXT_PREFIXES = frozenset({"code-mower/gate", "code-mower/gate-shadow"}), ("code-mower/gate/", "code-mower/gate-shadow/")
-_OWNER_HOLD_DESC_PREFIXES = ("owner action required", "protected path", "protected-path", "needs owner", "needs-owner", "manual approval", "p2 round limit")
+_OWNER_HOLD_DESC_PREFIXES = (
+    "owner action required", "owner-sitting", "owner sitting", "owner-decision", "owner decision",
+    "owner-hold", "owner hold", "protected path", "protected-path", "needs owner", "needs-owner",
+    "manual approval", "p2 round limit",
+)
+_P2_CAP_OWNER_HOLD_RE = re.compile(
+    r"^p2 cap \d+/\d+ reached(?:\s+on protected path\b|[^;]*;\s*owner (?:check-in|decision) required\b)"
+)
 MAX_INBOX_THREADS_PER_REPO, MAX_INBOX_THREADS_PER_REPO_LIMIT, MAX_COMMENT_PAGES = 50, 100, 5
 MAX_INBOX_PAGES_PER_PHASE, MAX_INBOX_PAGES_PER_CALL, _GITHUB_ISSUES_PER_PAGE = 20, 5, 100
 MAX_REPO_DIAGNOSTICS, MAX_DIAGNOSTIC_THREAD_NUMBERS, MAX_DIAGNOSTIC_INVALID_REASONS, MAX_MARKDOWN_DIAGNOSTIC_REPOS = 25, 10, 10, 10
@@ -171,7 +178,7 @@ def _is_valid_check_run(cr: Any) -> bool:
     if "pull_requests" in cr and (not isinstance(cr["pull_requests"], list) or any(not _is_valid_pr_ref(p) for p in cr["pull_requests"])):
         return False
     concl = cr.get("conclusion")
-    return (isinstance(concl, str) and concl.strip().lower() in _VALID_CHECK_RUN_CONCLUSIONS) if st == "completed" else (concl is None)
+    return (isinstance(concl, str) and concl.strip().lower() in _VALID_CHECK_RUN_CONCLUSIONS) if st == "completed" else (concl is None and cr.get("completed_at") is None)
 def _is_valid_status(st: Any) -> bool:
     if not (isinstance(st, Mapping) and isinstance(st.get("context"), str) and (ctx := st["context"].strip().lower()) and isinstance(st.get("state"), str) and st["state"].strip().lower() in _VALID_STATUS_STATES):
         return False
@@ -515,26 +522,33 @@ def _latest_activity_timestamp(req: ar.ReconstructedAgentRequest, thread: Mappin
     return max(candidates) if candidates else None
 def _iso_sort_key(raw: Any, *, limit: datetime | None = None) -> tuple[str, bool]:
     if (dt := _safe_parse_utc(raw)) is None:
-        return "", False
+        return "", raw is not None
     return ("", True) if (limit is not None and dt > limit) else (dt.isoformat(), False)
-def _pick_latest(entries: Sequence[tuple[tuple[str, int, int], ...]]) -> tuple[tuple[Any, ...], bool]:
+def _is_gate_owner_hold_desc(desc: str, *, pr_number: int | None = None) -> bool:
+    norm = desc.strip().lower()
+    if pr_number is not None and norm.startswith("shared head ("):
+        norm = re.sub(rf"^shared head \([^)]*\):\s*#{pr_number}\s+", "", norm, count=1)
+    return norm.startswith(_OWNER_HOLD_DESC_PREFIXES) or bool(_P2_CAP_OWNER_HOLD_RE.match(norm))
+def _pick_latest(entries: Sequence[tuple[tuple[str, int, str, int], ...]]) -> tuple[tuple[Any, ...], bool]:
     all_ids = all(e[0][1] > 0 for e in entries)
     ts_entries = [e for e in entries if e[0][0]]
     if ts_entries:
-        latest = max(ts_entries, key=lambda e: (e[0][0], e[0][1], e[0][2]))
+        latest = max(ts_entries, key=lambda e: e[0])
         untimed = [e for e in entries if not e[0][0]]
         if all_ids and untimed and (newer_pending := [e for e in untimed if e[1] == "pending" and e[0][1] > latest[0][1]]):
-            latest = max(newer_pending, key=lambda e: (e[0][1], e[0][2]))
+            latest = max(newer_pending, key=lambda e: e[0][1:])
+        elif untimed and latest[1] == "passed" and (newer_failed := [e for e in untimed if e[1] == "failed" and (not e[0][2] or e[0][2] >= latest[0][0]) and (not all_ids or e[0][1] > latest[0][1])]):
+            latest = max(newer_failed, key=lambda e: e[0][1:])
         ambig = len(entries) > 1 and ((not all_ids and (bool(untimed) or any(e[0][0] == latest[0][0] and e[1] != latest[1] for e in ts_entries))) or any(e[1] != "pending" for e in untimed))
         return latest, ambig
     if all_ids:
-        return max(entries, key=lambda e: (e[0][1], e[0][2])), False
-    return max(entries, key=lambda e: e[0][2]), len(entries) > 1
+        return max(entries, key=lambda e: e[0][1:]), False
+    return max(entries, key=lambda e: e[0][2:]), len(entries) > 1
 def _analyze_head_checks(*, check_runs: Any, statuses: Any, current_head_sha: str | None, pr_number: int | None, repo_id: int | None = None, required_checks: frozenset[str] | None = None, now_utc: datetime | None = None) -> tuple[bool, bool, bool, bool, datetime | None, bool]:
     """Return `(has_pending_scoped, has_pending_unscoped, has_repeated_same_sha_failure, has_gate_owner_hold, latest_check_started, ambiguous_ordering)`."""
     if not current_head_sha:
         return False, False, False, False, None, False
-    grouped: dict[str, list[tuple[tuple[str, int, int], str, bool]]] = {}
+    grouped: dict[str, list[tuple[tuple[str, int, str, int], str, bool]]] = {}
     cr_list, st_list = _extract_check_runs_list(check_runs, expected_sha=current_head_sha)[0], _extract_statuses_list(statuses, expected_sha=current_head_sha)[0]
     latest_cr_ts, ts_limit = None, (now_utc + timedelta(minutes=5)) if now_utc is not None else None
 
@@ -544,7 +558,7 @@ def _analyze_head_checks(*, check_runs: Any, statuses: Any, current_head_sha: st
             latest_cr_ts = sutc if (latest_cr_ts is None or sutc > latest_cr_ts) else latest_cr_ts
 
     ambiguous_ordering = False
-    cr_entries: list[tuple[str, str, str, tuple[str, int, int], str, bool]] = []
+    cr_entries: list[tuple[str, str, str, str, str, bool, int, int, str, bool]] = []
     for idx, cr in enumerate(cr_list or ()):
         name = str(cr.get("name") or "").strip().lower()
         if name.startswith("code-mower/audit/"):
@@ -573,30 +587,39 @@ def _analyze_head_checks(*, check_runs: Any, statuses: Any, current_head_sha: st
             app, cs = cr.get("app"), cr.get("check_suite")
             app_key = str(app.get("slug") or app.get("id") or "").strip().lower() if isinstance(app, Mapping) else ""
             suite_key = str(cs["id"]) if isinstance(cs, Mapping) and _pos_int(cs.get("id")) else ""
-            ts_key, ts_fut = _iso_sort_key(cr.get("completed_at") or cr.get("started_at"), limit=ts_limit)
-            ambiguous_ordering = ambiguous_ordering or ts_fut
-            okey = (ts_key, cr["id"] if _pos_int(cr.get("id")) else 0, idx)
-            cr_entries.append((name or str(idx), app_key, suite_key, okey, outcome, is_scoped))
-            if is_scoped:
+            st_key, st_fut = _iso_sort_key(cr.get("started_at"), limit=ts_limit)
+            cp_key, cp_fut = _iso_sort_key(cr.get("completed_at"), limit=ts_limit)
+            has_bad_ts = st_fut or cp_fut or (bool(st_key) and bool(cp_key) and cp_key < st_key) or (status != "completed" and cr.get("completed_at") is not None)
+            ambiguous_ordering = ambiguous_ordering or has_bad_ts
+            cid = cr["id"] if _pos_int(cr.get("id")) else 0
+            cr_entries.append((name or str(idx), app_key, suite_key, st_key, cp_key, has_bad_ts, cid, idx, outcome, is_scoped))
+            if is_scoped and not has_bad_ts:
                 _note_ts(cr.get("started_at") or cr.get("completed_at"))
     name_apps: dict[str, set[str]] = {}
     for nkey, akey, *_ in cr_entries:
         if akey:
             name_apps.setdefault(nkey, set()).add(akey)
-    for nkey, akey, skey, okey, outcome, is_scoped in cr_entries:
+    cr_raw_groups: dict[str, list[tuple[str, str, bool, int, int, str, bool]]] = {}
+    for nkey, akey, skey, st_key, cp_key, has_bad_ts, cid, idx, outcome, is_scoped in cr_entries:
         eff_app = next(iter(name_apps[nkey])) if (not akey and len(name_apps.get(nkey, ())) == 1) else akey
-        grouped.setdefault(f"cr:{eff_app}:{skey}:{nkey}", []).append((okey, outcome, is_scoped))
-    gate_statuses: list[tuple[tuple[str, int, int], bool]] = []
+        cr_raw_groups.setdefault(f"cr:{eff_app}:{skey}:{nkey}", []).append((st_key, cp_key, has_bad_ts, cid, idx, outcome, is_scoped))
+    for grp_key, raw_runs in cr_raw_groups.items():
+        has_pending = any(r[5] == "pending" for r in raw_runs)
+        eff_runs = raw_runs if has_pending else ([r for r in raw_runs if not r[2]] or raw_runs)
+        has_valid_start = any(r[0] for r in eff_runs)
+        for st_key, cp_key, has_bad_ts, cid, idx, outcome, is_scoped in eff_runs:
+            ts_key = "" if has_bad_ts else (st_key if has_valid_start else cp_key)
+            grouped.setdefault(grp_key, []).append(((ts_key, cid, "" if has_bad_ts else cp_key, idx), outcome, is_scoped))
+    gate_statuses: list[tuple[tuple[str, int, str, int], bool]] = []
     for idx, st in enumerate(st_list or ()):
         ctx, state = str(st.get("context") or "").strip().lower(), str(st.get("state") or "").strip().lower()
         ts_key, ts_fut = _iso_sort_key(st.get("updated_at") or st.get("created_at"), limit=ts_limit)
         ambiguous_ordering = ambiguous_ordering or ts_fut
-        okey = (ts_key, st["id"] if _pos_int(st.get("id")) else 0, -idx)
+        okey = (ts_key, st["id"] if _pos_int(st.get("id")) else 0, "", -idx)
         is_trusted_cm = isinstance(st.get("creator"), Mapping) and str(st["creator"].get("login") or "").strip().lower() in _TRUSTED_GATE_CREATORS
         if ctx in _GATE_CONTEXTS or ctx.startswith(_GATE_CONTEXT_PREFIXES):
             if ctx == "code-mower/gate" and is_trusted_cm and state in _VALID_STATUS_STATES:
-                desc_l = str(st.get("description") or "").strip().lower()
-                gate_statuses.append((okey, state != "success" and desc_l.startswith(_OWNER_HOLD_DESC_PREFIXES)))
+                gate_statuses.append((okey, state != "success" and _is_gate_owner_hold_desc(str(st.get("description") or ""), pr_number=pr_number)))
             continue
         is_scoped = True if ctx.startswith("code-mower/audit/") else (st.get("required") is True or (required_checks is not None and bool(ctx) and ctx in required_checks))
         if (ctx.startswith("code-mower/audit/") and not is_trusted_cm) or (not ctx.startswith("code-mower/audit/") and (st.get("required") is False or (required_checks is not None and not is_scoped))):
@@ -606,7 +629,7 @@ def _analyze_head_checks(*, check_runs: Any, statuses: Any, current_head_sha: st
             grouped.setdefault(f"st:{ctx or idx}", []).append((okey, outcome, is_scoped))
             if is_trusted_cm:
                 _note_ts(st.get("updated_at") or st.get("created_at"))
-    gate_latest, gate_ambig = _pick_latest(gate_statuses) if gate_statuses else ((("", 0, 0), False), False)
+    gate_latest, gate_ambig = _pick_latest(gate_statuses) if gate_statuses else ((("", 0, "", 0), False), False)
     ambiguous_ordering = ambiguous_ordering or gate_ambig
     has_gate_owner_hold = (any(e[1] for e in gate_statuses) if gate_ambig else bool(gate_latest[1])) if gate_statuses else False
     has_pending_scoped = has_pending_unscoped = has_repeated_failure = False
