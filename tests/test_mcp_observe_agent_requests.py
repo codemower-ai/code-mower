@@ -192,7 +192,7 @@ class McpObserveAgentRequestsTests(unittest.TestCase):
         open_pr = _iss(988, "open", "req_open_988", pr=True)
         closed_threads = [_iss(900 - i, "closed", "req_closed_tail" if i == 59 else None) for i in range(60)]
         calls: list[str] = []
-        crowded_map = {ep_for("owner/app", "all"): [open_pr, *closed_threads], ep_for("owner/app", "open"): [open_pr], ep_for("owner/app", "closed"): closed_threads, "repos/owner/app/pulls/988": {"head": {"sha": SHA_A}}, f"repos/owner/app/commits/{SHA_A}/check-runs?filter=all&per_page=100": {"total_count": 0, "check_runs": []}, f"repos/owner/app/commits/{SHA_A}/statuses?per_page=100": [], f"repos/owner/app/commits/{SHA_A}/check-suites?per_page=100": {"total_count": 0, "check_suites": []}}
+        crowded_map = {ep_for("owner/app", "all"): [open_pr, *closed_threads], ep_for("owner/app", "open"): [open_pr], ep_for("owner/app", "closed"): closed_threads, "repos/owner/app/pulls/988": {"head": {"sha": SHA_A}}, f"repos/owner/app/commits/{SHA_A}/check-runs?filter=all&per_page=100": {"total_count": 0, "check_runs": []}, f"repos/owner/app/commits/{SHA_A}/statuses?per_page=100": []}
         with patch.object(mar, "_gh_get_json", side_effect=lambda ep: (calls.append(ep), crowded_map[ep])[1]):
             p1 = mar.mower_agent_inbox(repo="owner/app", max_threads_per_repo=50)
             self.assertEqual([it["request_id"] for it in p1["items"]], ["req_open_988"])
@@ -346,14 +346,16 @@ class McpObserveAgentRequestsTests(unittest.TestCase):
         for bad_t in (*({**pr_waiting, "check_runs": [c]} for c in bad_crs), {**pr_waiting, "statuses": [{"id": 7, "context": "code-mower/gate", "state": "pending", "description": "owner_hold"}]}, {**pr_waiting, "labels": [{"bad": 1}]}):
             st_bad = run_st(bad_t, 10)
             self.assertEqual((st_bad["coverage"]["complete"], st_bad["coverage"]["reason"]), (False, "truncated"))
-        st_idless_hold = run_st({**pr_waiting, "check_runs": [], "statuses": [{"id": 10, "context": "code-mower/gate", "state": "success", "updated_at": iso(5), "creator": {"login": "code-mower-gate[bot]"}}, {"context": "code-mower/gate", "state": "pending", "description": "owner_hold", "updated_at": iso(10), "creator": {"login": "code-mower-gate[bot]"}}]}, 10)
-        st_ambig_hold = run_st({**pr_waiting, "check_runs": [], "statuses": [{"id": 10, "context": "code-mower/gate", "state": "success", "updated_at": iso(5), "creator": {"login": "code-mower-gate[bot]"}}, {"context": "code-mower/gate", "state": "pending", "description": "owner_hold", "creator": {"login": "code-mower-gate[bot]"}}]}, 10)
-        self.assertEqual((st_idless_hold["request"]["escalation"]["reason"], st_ambig_hold["request"]["escalation"]["reason"], st_ambig_hold["coverage"]["complete"]), ("owner_hold", "owner_hold", False))
+        st_idless_hold = run_st({**pr_waiting, "check_runs": [], "statuses": [{"id": 10, "context": "code-mower/gate", "state": "success", "updated_at": iso(5), "creator": {"login": "code-mower-gate[bot]"}}, {"context": "code-mower/gate", "state": "failure", "description": "owner_hold", "updated_at": iso(10), "creator": {"login": "code-mower-gate[bot]"}}]}, 10)
+        st_ambig_hold = run_st({**pr_waiting, "check_runs": [], "statuses": [{"id": 10, "context": "code-mower/gate", "state": "success", "updated_at": iso(5), "creator": {"login": "code-mower-gate[bot]"}}, {"context": "code-mower/gate", "state": "failure", "description": "owner_hold", "creator": {"login": "code-mower-gate[bot]"}}]}, 10)
+        st_pend_gate = run_st({**pr_waiting, "check_runs": [], "statuses": [{"id": 10, "context": "code-mower/gate", "state": "pending", "description": "Waiting for CI checks: check protected path", "updated_at": iso(10), "creator": {"login": "code-mower-gate[bot]"}}]}, 10)
+        self.assertEqual((st_idless_hold["request"]["escalation"]["reason"], st_ambig_hold["request"]["escalation"]["reason"], st_ambig_hold["coverage"]["complete"], st_pend_gate["request"]["escalation"]["classification"]), ("owner_hold", "owner_hold", False, "waiting_ack"))
         st_overlap = run_st({**pr_waiting, "check_runs": [audit_cr(42, "completed", id=10, conclusion="failure", started_at=iso(5), completed_at=iso(20)), audit_cr(42, "queued", id=11, started_at=None, completed_at=None)]}, 180)
+        st_exec_rec = run_st({**pr_waiting, "check_runs": [audit_cr(42, "completed", id=10, conclusion="success", started_at=iso(5), completed_at=iso(25)), audit_cr(42, "completed", id=11, conclusion="failure", started_at=iso(10), completed_at=iso(15)), audit_cr(42, "completed", id=9, conclusion="failure", started_at=iso(1), completed_at=iso(4))]}, 15)
         st_same_name = run_st({**pr_waiting, "check_runs": [{"id": 1, "name": "test", "status": "in_progress", "started_at": iso(5), "head_sha": SHA_A, "app": {"slug": "app-a"}}, {"id": 2, "name": "test", "status": "completed", "conclusion": "success", "started_at": iso(10), "head_sha": SHA_A, "app": {"slug": "app-b"}}]}, 180)
         st_mixed_app = run_st({**pr_waiting, "check_runs": [{"id": 1, "name": "ci / test", "status": "in_progress", "started_at": iso(5), "head_sha": SHA_A}, {"id": 2, "name": "ci / test", "status": "completed", "conclusion": "success", "started_at": iso(10), "head_sha": SHA_A, "app": {"slug": "github-actions"}}]}, 180)
         st_diff_suite = run_st({**pr_waiting, "check_runs": [{"id": 1, "name": "test", "status": "completed", "conclusion": "failure", "required": True, "head_sha": SHA_A, "app": {"slug": "github-actions"}, "check_suite": {"id": 101}}, {"id": 2, "name": "test", "status": "completed", "conclusion": "failure", "required": True, "head_sha": SHA_A, "app": {"slug": "github-actions"}, "check_suite": {"id": 102}}]}, 15)
-        self.assertEqual((st_overlap["request"]["escalation"]["classification"], st_same_name["request"]["escalation"]["classification"], st_mixed_app["request"]["escalation"]["classification"], st_diff_suite["request"]["escalation"]["classification"]), ("transient_waiting", "transient_waiting", "potentially_stalled", "waiting_ack"))
+        self.assertEqual((st_overlap["request"]["escalation"]["classification"], st_exec_rec["request"]["escalation"]["classification"], st_same_name["request"]["escalation"]["classification"], st_mixed_app["request"]["escalation"]["classification"], st_diff_suite["request"]["escalation"]["classification"]), ("transient_waiting", "waiting_ack", "transient_waiting", "potentially_stalled", "waiting_ack"))
         pr_ci = {**pr_waiting, "check_runs": [{"id": 4, "name": "optional-lint", "status": "in_progress", "started_at": iso(175), "head_sha": SHA_A}]}
         bad_pol_st = run_st(pr_ci, 180, policy_fetcher=lambda _r: {"branch_protection": {"required_checks": None}})
         auto_pol_st = run_st(pr_ci, 180, policy_fetcher=lambda _r: {"branch_protection": {"required_checks": "auto"}})
@@ -398,29 +400,21 @@ class McpObserveAgentRequestsTests(unittest.TestCase):
         self.assertEqual((misc_by["req_nots"]["classification"], misc_by["req_nots"]["age_minutes"], misc_by["req_resp"]["classification"], misc_by["req_term"]["classification"]), ("unknown_age", None, "awaiting_resolution", "terminal"))
         st_closed = run_st({"number": 71, "target_type": "pr", "state": "closed", "current_head_sha": SHA_A, "comments": [_comment(_marker(_payload(request_id="req_cl", kind="needs_owner", target={"type": "pr", "number": 71, "head_sha": None}, created_at=iso(0))), author="owner", cid=1)]}, 300)
         self.assertEqual((st_closed["request"]["escalation"]["classification"], st_closed["request"]["escalation"]["escalate_to_owner"]), ("terminal", False))
-        # 6. Live fetchers query filter=all check-runs, statuses & check-suites for open marked PRs; fail closed on errors/partial/missing state or labels; skip unmarked PRs.
+        # 6. Live fetchers query filter=all check-runs & statuses for open marked PRs; fail closed on errors/partial/missing state or labels; skip unmarked PRs.
         seen_eps: list[str] = []
         live_routes = {
-            "repos/owner/app/issues/80": {"number": 80, "title": "Marked PR", "state": "open", "comments": 1, "pull_request": {}, "labels": []},
+            "repos/owner/app/issues/80": {"number": 80, "title": "Marked PR", "state": "open", "comments": 1, "pull_request": {}, "labels": []}, "repos/owner/app/pulls/80": {"head": {"sha": SHA_A}, "base": {"repo": {"id": 888}}},
             "repos/owner/app/issues/80/comments?per_page=100&page=1": [_comment(_marker(_payload(request_id="req_live", verb="fix", target={"type": "pr", "number": 80, "head_sha": SHA_A}, created_at=iso(0))), author="owner", cid=1)],
-            "repos/owner/app/pulls/80": {"head": {"sha": SHA_B}, "base": {"repo": {"id": 888}}},
-            f"repos/owner/app/commits/{SHA_B}/check-runs?filter=all&per_page=100": {"total_count": 1, "check_runs": [audit_cr(80, "queued", id=9, head_sha=SHA_B)]},
-            f"repos/owner/app/commits/{SHA_B}/statuses?per_page=100": [],
-            f"repos/owner/app/commits/{SHA_B}/check-suites?per_page=100": {"total_count": 2, "check_suites": [{"id": 500, "head_sha": SHA_B, "created_at": iso(230), "pull_requests": [{"number": 80, "base": {"repo": {"id": 888}}}]}, {"id": 501, "head_sha": SHA_B, "created_at": iso(238), "pull_requests": [{"number": 80, "base": {"repo": {"id": 888}}}]}]},
+            f"repos/owner/app/commits/{SHA_A}/check-runs?filter=all&per_page=100": {"total_count": 1, "check_runs": [audit_cr(80, "queued", id=9)]}, f"repos/owner/app/commits/{SHA_A}/statuses?per_page=100": [],
             "repos/owner/app/issues/81": {"number": 81, "title": "Err CR", "state": "open", "comments": 0, "pull_request": {}, "labels": [], "user": {"login": "owner"}, "body": _marker(_payload(request_id="req_e", verb="fix", target={"type": "pr", "number": 81, "head_sha": SHA_A}, created_at=iso(0)))},
             "repos/owner/app/issues/81/comments?per_page=100&page=1": [], "repos/owner/app/pulls/81": {"head": {"sha": SHA_A}},
-            f"repos/owner/app/commits/{SHA_A}/statuses?per_page=100": [], f"repos/owner/app/commits/{SHA_A}/check-suites?per_page=100": {"total_count": 0, "check_suites": []},
-            "repos/owner/app/issues/82": {"number": 82, "title": "No marker PR", "state": "open", "comments": 0, "pull_request": {}, "labels": [], "body": "plain"},
-            "repos/owner/app/issues/82/comments?per_page=100&page=1": [], "repos/owner/app/pulls/82": {"head": {"sha": SHA_A}},
+            "repos/owner/app/issues/82": {"number": 82, "title": "No marker PR", "state": "open", "comments": 0, "pull_request": {}, "labels": [], "body": "plain"}, "repos/owner/app/issues/82/comments?per_page=100&page=1": [], "repos/owner/app/pulls/82": {"head": {"sha": SHA_A}},
         }
         with patch.object(mar, "_gh_get_json", side_effect=lambda ep: (seen_eps.append(ep), live_routes[ep])[1]):
             live_st = mar.mower_request_status(repo="owner/app", number=80, now=base + timedelta(hours=4))
-            self.assertEqual((live_st["coverage"]["complete"], live_st["request"]["escalation"]["classification"], live_st["request"]["escalation"]["age_minutes"]), (True, "transient_waiting", 10.0))
+            self.assertEqual((live_st["coverage"]["complete"], live_st["request"]["escalation"]["classification"]), (True, "transient_waiting"))
             seen_eps.clear()
             self.assertEqual((mar.mower_request_status(repo="owner/app", number=82, now=base)["found"], any("check-runs" in e for e in seen_eps)), (False, False))
-        with patch.object(mar, "_gh_get_json", side_effect=lambda ep: ({**live_routes, f"repos/owner/app/commits/{SHA_B}/check-runs?filter=all&per_page=100": {"total_count": 0, "check_runs": []}})[ep]):
-            suite_st = mar.mower_request_status(repo="owner/app", number=80, now=base + timedelta(hours=4))
-        self.assertEqual((suite_st["coverage"]["complete"], suite_st["request"]["escalation"]["classification"], suite_st["request"]["escalation"]["age_minutes"]), (True, "waiting_ack", 10.0))
         err_routes = {k: v for k, v in live_routes.items() if "check-runs" not in k}
         with patch.object(mar, "_gh_get_json", side_effect=lambda ep: err_routes[ep] if ep in err_routes else (_ for _ in ()).throw(RuntimeError("cr 500"))):
             degraded_cr = mar.mower_request_status(repo="owner/app", number=81, now=base + timedelta(minutes=20))

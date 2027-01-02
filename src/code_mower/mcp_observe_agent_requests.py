@@ -202,30 +202,7 @@ def _fetch_pr_check_runs(repo: str, head_sha: str) -> tuple[list[dict[str, Any]]
         return ([dict(cr) for cr in parsed], bad or not total_ok or len(raw["check_runs"]) >= 100) if parsed is not None else (None, True)
     except Exception:  # noqa: BLE001
         return None, True
-def _fetch_pr_head_pushed_at(repo: str, head_sha: str, *, pr_number: int, repo_id: int | None) -> tuple[str | None, bool]:
-    try:
-        raw = _gh_get_json(f"repos/{repo}/commits/{head_sha}/check-suites?per_page=100")
-        if not isinstance(raw, Mapping) or not isinstance(raw.get("check_suites"), list):
-            return None, True
-        suites = raw["check_suites"]
-        bad = not (type(raw.get("total_count")) is int and raw["total_count"] == len(suites)) or len(suites) >= 100
-        best_dt, best_str = None, None
-        for cs in suites:
-            ts_str, _, ts_ok = ar._parse_iso_dt(cs.get("created_at")) if isinstance(cs, Mapping) else (None, None, False)
-            dt = _safe_parse_utc(ts_str) if (ts_ok and ts_str) else None
-            prs_bad = isinstance(cs, Mapping) and "pull_requests" in cs and (not isinstance(cs["pull_requests"], list) or any(not _is_valid_pr_ref(p) for p in cs["pull_requests"]))
-            if not isinstance(cs, Mapping) or ar._norm_sha40(cs.get("head_sha"), required=True) != (head_sha, True) or dt is None or prs_bad:
-                bad = True
-                continue
-            prs = cs.get("pull_requests") or ()
-            if prs and not _pr_refs_match(prs, pr_number, head_sha, repo_id):
-                continue
-            if best_dt is None or dt < best_dt:
-                best_dt, best_str = dt, ts_str
-        return best_str, bad
-    except Exception:  # noqa: BLE001
-        return None, True
-def _fetch_pr_observation(repo: str, head_sha: str, *, pr_number: int, repo_id: int | None) -> tuple[list[dict[str, Any]] | None, list[dict[str, Any]] | None, str | None, bool]:
+def _fetch_pr_observation(repo: str, head_sha: str) -> tuple[list[dict[str, Any]] | None, list[dict[str, Any]] | None, bool]:
     check_runs, cr_trunc = _fetch_pr_check_runs(repo, head_sha)
     try:
         raw = _gh_get_json(f"repos/{repo}/commits/{head_sha}/statuses?per_page=100")
@@ -233,15 +210,14 @@ def _fetch_pr_observation(repo: str, head_sha: str, *, pr_number: int, repo_id: 
         statuses, st_trunc = ([dict(st) for st in parsed], bad or len(raw) >= 100) if parsed is not None else (None, True)
     except Exception:  # noqa: BLE001
         statuses, st_trunc = None, True
-    head_pushed_at, cs_trunc = _fetch_pr_head_pushed_at(repo, head_sha, pr_number=pr_number, repo_id=repo_id)
-    return check_runs, statuses, head_pushed_at, cr_trunc or st_trunc or cs_trunc
+    return check_runs, statuses, cr_trunc or st_trunc
 def _norm_thread_state(raw_state: Any) -> tuple[str, bool]:
     st = raw_state.strip().lower() if isinstance(raw_state, str) and raw_state.strip().lower() in {"open", "closed"} else "unknown"
     return st, st == "unknown"
-def _hydrate_pr_obs(repo: str, num: int, *, is_pr: bool, state_str: str, has_marker: bool, always_meta: bool) -> tuple[str | None, int | None, str | None, list[dict[str, Any]] | None, list[dict[str, Any]] | None, bool]:
+def _hydrate_pr_obs(repo: str, num: int, *, is_pr: bool, state_str: str, has_marker: bool, always_meta: bool) -> tuple[str | None, int | None, list[dict[str, Any]] | None, list[dict[str, Any]] | None, bool]:
     head_sha, repo_id, sha_trunc = _fetch_pr_meta(repo, num) if (is_pr and (always_meta or has_marker)) else (None, None, False)
-    check_runs, statuses, head_pushed_at, obs_trunc = _fetch_pr_observation(repo, head_sha, pr_number=num, repo_id=repo_id) if (is_pr and head_sha and has_marker and state_str != "closed") else (None, None, None, False)
-    return head_sha, repo_id, head_pushed_at, check_runs, statuses, sha_trunc or obs_trunc
+    check_runs, statuses, obs_trunc = _fetch_pr_observation(repo, head_sha) if (is_pr and head_sha and has_marker and state_str != "closed") else (None, None, False)
+    return head_sha, repo_id, check_runs, statuses, sha_trunc or obs_trunc
 
 
 def _default_thread_fetcher(repo: str, number: int) -> dict[str, Any]:
@@ -256,8 +232,8 @@ def _default_thread_fetcher(repo: str, number: int) -> dict[str, Any]:
     comments, truncated = _fetch_issue_comments_bounded(repo, number, expected_count=exp_cnt)
     has_marker = ar.MARKER_BASE_PREFIX in body_str or any(ar.MARKER_BASE_PREFIX in str(c.get("body") or "") for c in comments)
     labels_bad = state_str != "closed" and not isinstance(issue.get("labels"), list)
-    head_sha, repo_id, head_pushed_at, check_runs, statuses, pr_trunc = _hydrate_pr_obs(repo, number, is_pr=target_type == "pr", state_str=state_str, has_marker=has_marker, always_meta=True)
-    return {"repo": repo, "repo_id": repo_id, "number": number, "target_type": target_type, "state": state_str, "title": issue.get("title") or "", "labels": issue.get("labels"), "body": issue.get("body") if not body_bad else None, "user": issue.get("user"), "created_at": issue.get("created_at"), "updated_at": issue.get("updated_at"), "current_head_sha": head_sha, "head_pushed_at": head_pushed_at, "check_runs": check_runs, "statuses": statuses, "comments": comments, "truncated": truncated or pr_trunc or state_bad or body_bad or labels_bad}
+    head_sha, repo_id, check_runs, statuses, pr_trunc = _hydrate_pr_obs(repo, number, is_pr=target_type == "pr", state_str=state_str, has_marker=has_marker, always_meta=True)
+    return {"repo": repo, "repo_id": repo_id, "number": number, "target_type": target_type, "state": state_str, "title": issue.get("title") or "", "labels": issue.get("labels"), "body": issue.get("body") if not body_bad else None, "user": issue.get("user"), "created_at": issue.get("created_at"), "updated_at": issue.get("updated_at"), "current_head_sha": head_sha, "check_runs": check_runs, "statuses": statuses, "comments": comments, "truncated": truncated or pr_trunc or state_bad or body_bad or labels_bad}
 
 
 def _hydrate_repo_issue_thread(repo: str, item: Mapping[str, Any]) -> dict[str, Any]:
@@ -273,8 +249,8 @@ def _hydrate_repo_issue_thread(repo: str, item: Mapping[str, Any]) -> dict[str, 
         return {"repo": repo, "number": num, "target_type": target_type, "error": ws.sanitize_untrusted_text(str(exc) or exc.__class__.__name__, max_chars=120), "truncated": True}
     has_marker = has_body_marker or any(ar.MARKER_BASE_PREFIX in str(c.get("body") or "") for c in comments)
     labels_bad = state_str != "closed" and not isinstance(item.get("labels"), list)
-    head_sha, repo_id, head_pushed_at, check_runs, statuses, pr_trunc = _hydrate_pr_obs(repo, num, is_pr=target_type == "pr", state_str=state_str, has_marker=has_marker, always_meta=False)
-    return {"repo": repo, "repo_id": repo_id, "number": num, "target_type": target_type, "state": state_str, "title": item.get("title") or "", "labels": item.get("labels"), "body": body if has_body_marker else None, "user": item.get("user"), "created_at": item.get("created_at"), "updated_at": item.get("updated_at"), "current_head_sha": head_sha, "head_pushed_at": head_pushed_at, "check_runs": check_runs, "statuses": statuses, "comments": comments, "truncated": c_trunc or pr_trunc or state_bad or body_bad or labels_bad}
+    head_sha, repo_id, check_runs, statuses, pr_trunc = _hydrate_pr_obs(repo, num, is_pr=target_type == "pr", state_str=state_str, has_marker=has_marker, always_meta=False)
+    return {"repo": repo, "repo_id": repo_id, "number": num, "target_type": target_type, "state": state_str, "title": item.get("title") or "", "labels": item.get("labels"), "body": body if has_body_marker else None, "user": item.get("user"), "created_at": item.get("created_at"), "updated_at": item.get("updated_at"), "current_head_sha": head_sha, "check_runs": check_runs, "statuses": statuses, "comments": comments, "truncated": c_trunc or pr_trunc or state_bad or body_bad or labels_bad}
 
 
 def _default_repo_threads_fetcher(repo: str, *, max_threads: int = MAX_INBOX_THREADS_PER_REPO, start_phase: str = "open", start_page: int = 1, start_offset: int = 0) -> dict[str, Any]:
@@ -539,11 +515,18 @@ def _latest_activity_timestamp(req: ar.ReconstructedAgentRequest, thread: Mappin
 def _iso_sort_key(raw: Any) -> str:
     return dt.isoformat() if (dt := _safe_parse_utc(raw)) is not None else ""
 def _pick_latest(entries: Sequence[tuple[tuple[str, int, int], ...]]) -> tuple[tuple[Any, ...], bool]:
-    if all(e[0][1] > 0 for e in entries):
-        return max(entries, key=lambda e: (e[0][1], e[0][0], e[0][2])), False
-    latest = max(entries, key=lambda e: (1 if e[0][0] else 0, e[0][0], e[0][2]))
-    ambig = len(entries) > 1 and (any(not e[0][0] for e in entries) or any(e[0][0] == latest[0][0] and e[1] != latest[1] for e in entries))
-    return latest, ambig
+    all_ids = all(e[0][1] > 0 for e in entries)
+    ts_entries = [e for e in entries if e[0][0]]
+    if ts_entries:
+        latest = max(ts_entries, key=lambda e: (e[0][0], e[0][1], e[0][2]))
+        untimed = [e for e in entries if not e[0][0]]
+        if all_ids and untimed and (newer_pending := [e for e in untimed if e[1] == "pending" and e[0][1] > latest[0][1]]):
+            latest = max(newer_pending, key=lambda e: (e[0][1], e[0][2]))
+        ambig = len(entries) > 1 and ((not all_ids and (bool(untimed) or any(e[0][0] == latest[0][0] and e[1] != latest[1] for e in ts_entries))) or any(e[1] != "pending" for e in untimed))
+        return latest, ambig
+    if all_ids:
+        return max(entries, key=lambda e: (e[0][1], e[0][2])), False
+    return max(entries, key=lambda e: e[0][2]), len(entries) > 1
 def _analyze_head_checks(*, check_runs: Any, statuses: Any, current_head_sha: str | None, pr_number: int | None, repo_id: int | None = None, required_checks: frozenset[str] | None = None, now_utc: datetime | None = None) -> tuple[bool, bool, bool, bool, datetime | None, bool]:
     """Return `(has_pending_scoped, has_pending_unscoped, has_repeated_same_sha_failure, has_gate_owner_hold, latest_check_started, ambiguous_ordering)`."""
     if not current_head_sha:
@@ -581,7 +564,7 @@ def _analyze_head_checks(*, check_runs: Any, statuses: Any, current_head_sha: st
             app, cs = cr.get("app"), cr.get("check_suite")
             app_key = str(app.get("slug") or app.get("id") or "").strip().lower() if isinstance(app, Mapping) else ""
             suite_key = str(cs["id"]) if isinstance(cs, Mapping) and _pos_int(cs.get("id")) else ""
-            okey = (_iso_sort_key(cr.get("started_at") or cr.get("completed_at")), cr["id"] if _pos_int(cr.get("id")) else 0, idx)
+            okey = (_iso_sort_key(cr.get("completed_at") or cr.get("started_at")), cr["id"] if _pos_int(cr.get("id")) else 0, idx)
             cr_entries.append((name or str(idx), app_key, suite_key, okey, outcome, is_scoped))
             if is_scoped:
                 _note_ts(cr.get("started_at") or cr.get("completed_at"))
@@ -599,7 +582,8 @@ def _analyze_head_checks(*, check_runs: Any, statuses: Any, current_head_sha: st
         is_trusted_cm = isinstance(st.get("creator"), Mapping) and str(st["creator"].get("login") or "").strip().lower() in _TRUSTED_GATE_CREATORS
         if ctx in _GATE_CONTEXTS or ctx.startswith(_GATE_CONTEXT_PREFIXES):
             if ctx == "code-mower/gate" and is_trusted_cm and state in _VALID_STATUS_STATES:
-                gate_statuses.append((okey, state != "success" and any(tok in str(st.get("description") or "").lower() for tok in _OWNER_HOLD_TOKENS)))
+                desc_l = str(st.get("description") or "").strip().lower()
+                gate_statuses.append((okey, state in {"failure", "error"} and not desc_l.startswith("waiting for ") and any(tok in desc_l for tok in _OWNER_HOLD_TOKENS)))
             continue
         is_scoped = True if ctx.startswith("code-mower/audit/") else (st.get("required") is True or (required_checks is not None and bool(ctx) and ctx in required_checks))
         if (ctx.startswith("code-mower/audit/") and not is_trusted_cm) or (not ctx.startswith("code-mower/audit/") and (st.get("required") is False or (required_checks is not None and not is_scoped))):
@@ -609,13 +593,9 @@ def _analyze_head_checks(*, check_runs: Any, statuses: Any, current_head_sha: st
             grouped.setdefault(f"st:{ctx or idx}", []).append((okey, outcome, is_scoped))
             if is_trusted_cm:
                 _note_ts(st.get("updated_at") or st.get("created_at"))
-    ambiguous_ordering = False
-    if gate_statuses:
-        gate_latest, gate_ambig = _pick_latest(gate_statuses)
-        ambiguous_ordering = ambiguous_ordering or gate_ambig
-        has_gate_owner_hold = any(e[1] for e in gate_statuses) if gate_ambig else bool(gate_latest[1])
-    else:
-        has_gate_owner_hold = False
+    gate_latest, gate_ambig = _pick_latest(gate_statuses) if gate_statuses else ((("", 0, 0), False), False)
+    ambiguous_ordering = gate_ambig
+    has_gate_owner_hold = (any(e[1] for e in gate_statuses) if gate_ambig else bool(gate_latest[1])) if gate_statuses else False
     has_pending_scoped = has_pending_unscoped = has_repeated_failure = False
     for runs in grouped.values():
         (_, latest_outcome, is_scoped), grp_ambig = _pick_latest(runs)
@@ -652,11 +632,9 @@ def _classify_request_escalation(req: ar.ReconstructedAgentRequest, *, thread: M
         return _result("terminal", "thread_closed")
     labels = set(thread.get("labels") or ())
     blk_reason = next((r for cond, r in (
-        (req.state == "needs_owner", "needs_owner"),
-        ("ambiguous_claim" in req.anomalies or req.state == "ambiguous_claim", "ambiguous_claim"),
+        (req.state == "needs_owner", "needs_owner"), ("ambiguous_claim" in req.anomalies or req.state == "ambiguous_claim", "ambiguous_claim"),
         ("stale_head_sha" in req.anomalies or req.state == "stale_head_sha" or (is_pr and req.verb not in ar.HEAD_SHA_REQUIRED_VERBS and bool(req.target.head_sha) and bool(current_head) and req.target.head_sha != current_head), "stale_head_sha"),
-        (req.state == "invalid", "invalid_request_state"),
-        (bool(labels & _OWNER_HOLD_LABELS) or any("owner-hold" in lb for lb in labels) or (is_pr and has_gate_hold), "owner_hold"),
+        (req.state == "invalid", "invalid_request_state"), (bool(labels & _OWNER_HOLD_LABELS) or any("owner-hold" in lb for lb in labels) or (is_pr and has_gate_hold), "owner_hold"),
     ) if cond), None)
     if blk_reason is not None:
         return _result("blocked_needs_owner", blk_reason, escalate=True)
