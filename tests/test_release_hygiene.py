@@ -658,6 +658,11 @@ class ReleaseHygieneTests(_ReleaseHygieneBase):
         self.assertNotIn("board_wait.py", pypi_doc)
         self.assertNotIn("board_service_mode.py", pypi_doc)
         self.assertNotIn("assert_board_repo_paths.py", pypi_doc)
+        self.assertNotIn("code-mower cloud board-snapshot", pypi_doc)
+        self.assertNotIn("board-snapshot.json", pypi_doc)
+        self.assertNotIn("board-preflight.json", pypi_doc)
+        self.assertNotIn("BOARD_SNAPSHOT_DIR", pypi_doc)
+        self.assertIn("code-mower release campaign upload", pypi_doc)
 
     def test_ordered_runbook_bash_blocks_declare_the_fail_fast_contract(self) -> None:
         blocks = re.findall(r"```bash\n(.*?)```", self._runbook_section(), flags=re.DOTALL)
