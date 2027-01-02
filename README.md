@@ -10,13 +10,13 @@ It is not a drop-in unattended merge gate. Humans still own credentials,
 repository policy, reviewer promotion, and exceptional decisions.
 
 <!-- code-mower:release-facts:start -->
-This source defines Code Mower `v4.2.2`, with package spec
-`code-mower==4.2.2`. Confirm the release tag on GitHub Releases and the package
+This source defines Code Mower `v4.3.0`, with package spec
+`code-mower==4.3.0`. Confirm the release tag on GitHub Releases and the package
 version on the selected index before using an index install command; source version
 and publication state are separate facts.
 Python 3.12 or newer is required.
-See the [release notes](https://github.com/codemower-ai/code-mower/blob/main/docs/v422-release-notes.md)
-and [qualification contract](https://github.com/codemower-ai/code-mower/blob/main/docs/v422-qualification.md).
+See the [release notes](https://github.com/codemower-ai/code-mower/blob/main/docs/v430-release-notes.md)
+and [qualification contract](https://github.com/codemower-ai/code-mower/blob/main/docs/v430-qualification.md).
 <!-- code-mower:release-facts:end -->
 Historical v1.4.x artifacts and qualification records remain unchanged.
 The v1.4.2 release did not claim the bounded hosted Devin canary tracked by
@@ -24,8 +24,8 @@ The v1.4.2 release did not claim the bounded hosted Devin canary tracked by
 not claimed by its immutable qualification record.
 
 Documentation on `main` follows the source on `main`. For an installed
-release, read its immutable versioned guide. After v4.2.2 publication, use the
-[`v4.2.2` guide](https://github.com/codemower-ai/code-mower/blob/v4.2.2/docs/try-in-10-minutes.md).
+release, read its immutable versioned guide. After v4.3.0 publication, use the
+[`v4.3.0` guide](https://github.com/codemower-ai/code-mower/blob/v4.3.0/docs/try-in-10-minutes.md).
 Confirm the tag and package exist before using pinned install commands.
 
 ## What Code Mower Adds
@@ -46,13 +46,19 @@ The default setup is deliberately small: Claude Code and Codex. Additional
 participants are opt-in and keep their own execution, privacy, cost, and
 promotion requirements.
 
+### What's New In v4.3.0
+
+- **Agent Coordination Phase 2 (`claim_refs.py`, `agent_request_cli.py`; #1754, #1757, #1760, #1761).** Ships vendor-independent create-only `cm-claim/<task-id>` claim refs and `code-mower claim`, preview-by-default `code-mower agent-request` helpers with `--apply` and fail-closed `--human-authorized` gates, and paired stale-claim warning suppression in `mower_work_in_progress`.
+- **Observe MCP inbox, overlap & transient-vs-stalled escalation hardening (#1755, #1762, #1766).** Prioritizes open inbox threads with bounded cursor pagination and sanitized per-repo diagnostics in `mower_agent_inbox`, clarifies empty-diff guidance in `mower_check_overlap`, and classifies transient vs stalled waits with owner-hold gate wording and audit rerun ordering.
+- **Release runbook & readiness cleanup (#1763, #1764).** Retires legacy Step 16 `cloud board-snapshot` readiness checks, tests, and PyPI runbook documentation.
+
+<!-- code-mower:historical:start -->
 ### What's New In v4.2.2
 
 - **Legacy Retirement Phases 1–3 (`~50,338` net LOC removed; #1725–#1728, #1730–#1732, #1734, #1736–#1740, #1742–#1747, #1749–#1751).** Retires and deletes frozen supervisor, operator, work-orders, and board modules, CLI subcommands, CI jobs, tests, and docs while decoupling retained code.
 - **Agent Coordination Phase 1 & Observe MCP hardening (#1733, #1735, #1741).** Adds `agent_requests.py` request parsing, lifecycle reconstruction, and fleet agents registry plus read-only `mower_agent_inbox` and `mower_request_status` MCP Observe tools, and hardens Observe coverage counts, draft/waiting reconciliation, and insights summaries.
 - **Managed Reviewer replay endpoint & `#1748` productivity/CLI fixes (#1729, #1752).** Ships read-only `POST /tasks/evaluate-replay` in `managed_reviewer/server.py` and resolves spend scorecard aggregation, zero-count fallback, and safe LaunchAgent cleanup.
 
-<!-- code-mower:historical:start -->
 ### What's New In v4.2.1
 
 - **Observe MCP & Managed Reviewer hardening sweep (#1714, #1715, #1716, #1717, #1721, #1722).** Fixes all 22 P2 findings across `#1695`, `#1697`, `#1698`, `#1699`, `#1703`, `#1705`, and `#1708` — hardening worktree `gitdir`/`commondir` containment, `O(n)` PEM redaction, MCP roots invalidation and `openWorldHint`, Cloud Gate Check Run/findings trust, streamed overlap checks, exact-SHA WIP reservations, and strict `origin/HEAD` policy resolution.
@@ -396,7 +402,7 @@ and the [Cloud Data Contract](https://github.com/codemower-ai/code-mower/blob/ma
 
 ## Optional Hosted Slack
 
-v4.2.2 retains the basic Slack control surface introduced in v1.5.0 for one
+v4.3.0 retains the basic Slack control surface introduced in v1.5.0 for one
 private workspace and one authorized private, unshared channel. A Code Mower
 team administrator opens
 **Setup → Manage Slack integration** in the hosted dashboard and completes OAuth
@@ -425,7 +431,7 @@ for both workflows, supported behavior, and the trust boundary.
 
 ## Current Capabilities And Limits
 
-| Area | v4.2.2 posture |
+| Area | v4.3.0 posture |
 | --- | --- |
 | Default builders and reviewers | Claude Code + Codex (plus opt-in calibrated Antigravity reviewer lane) |
 | Qualified session hosts | Codex, Claude Code, Grok Build (formerly Cursor), and Antigravity (owner-directed) |
@@ -440,7 +446,7 @@ for both workflows, supported behavior, and the trust boundary.
 
 GitLab, Bitbucket, broad unattended rollout, uncalibrated merge gates, Devin
 peer-orchestrator/reviewer parity, a hosted work-order CLI, a required Graphify
-dependency, Slack-to-Board links, and rich Slack UX are outside v4.2.2. The current priorities
+dependency, Slack-to-Board links, and rich Slack UX are outside v4.3.0. The current priorities
 and boundaries are recorded in
 [Current State And Roadmap](https://github.com/codemower-ai/code-mower/blob/main/docs/current-state-and-roadmap.md).
 
@@ -448,7 +454,7 @@ and boundaries are recorded in
 
 Graphify's optional bounded provider foundation landed in v1.4.0; its complete
 qualified integration, scorecard and query behavior shipped in v1.4.1 and
-remain available in v4.2.2. It is separately installed into an operator-owned
+remain available in v4.3.0. It is separately installed into an operator-owned
 environment, explicitly activated, and outside the base dependency set: a
 default Claude + Codex install adds no Graphify dependency, no indexer, no
 background service, and no watcher.
