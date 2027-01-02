@@ -670,6 +670,58 @@ class McpObserveOverlapTests(unittest.TestCase):
                 "No overlapping paths detected across all registered clones, worktrees, branches, and open PRs (advisory).",
             )
 
+    def test_track_a4_cm_claim_paired_vendor_branch_and_pr_stale_correlation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            c1, c2, cfg, bare = _setup_two_clones(root)
+            _git(c1, "remote", "set-url", "origin", str(bare))
+            _git(c2, "remote", "set-url", "origin", str(bare))
+            base_sha = _git(c1, "rev-parse", "origin/main")
+
+            # 1. Active paired vendor branch with commits suppresses stale warning on remote & local cm-claim/task-active.
+            _git(c1, "branch", "cm-claim/task-active", base_sha)
+            _git(c1, "push", "-q", "origin", "cm-claim/task-active")
+            _git(c1, "checkout", "-q", "-b", "codex/task-active", base_sha)
+            _commit(c1, "src/task_active.py", "ok = True\n", "implement task-active")
+            _git(c1, "push", "-q", "origin", "codex/task-active")
+            _git(c1, "checkout", "-q", "main")
+
+            # 2. Paired vendor branch with open PR (even zero local diff) suppresses stale warning on cm-claim/task-pr.
+            _git(c1, "branch", "cm-claim/task-pr", base_sha)
+            _git(c1, "push", "-q", "origin", "cm-claim/task-pr")
+
+            # 3. Unpaired cm-claim/task-orphan AND cm-claim/task-zero (paired with zero-diff branch, no PR) KEEP stale warning.
+            _git(c1, "branch", "cm-claim/task-orphan", base_sha)
+            _git(c1, "push", "-q", "origin", "cm-claim/task-orphan")
+            _git(c1, "branch", "cm-claim/task-zero", base_sha)
+            _git(c1, "branch", "claude/task-zero", base_sha)
+            _git(c1, "push", "-q", "origin", "cm-claim/task-zero", "claude/task-zero")
+            # Non-vendor prefix (feature/task-orphan) with commits must NOT suppress cm-claim/task-orphan.
+            _git(c1, "checkout", "-q", "-b", "feature/task-orphan", base_sha)
+            _commit(c1, "src/non_vendor.py", "x = 1\n", "non vendor commit")
+            _git(c1, "checkout", "-q", "main")
+
+            _git(c2, "fetch", "-q", "origin")
+            for c in (c1, c2):
+                _git(c, "remote", "set-url", "origin", "https://github.com/acme/demo.git")
+
+            open_prs = lambda _r: [  # noqa: E731
+                {"number": 77, "title": "Active PR", "headRefName": "codex/task-pr", "headRefOid": base_sha, "isCrossRepository": False, "changedFiles": 1, "url": "https://github.com/acme/demo/pull/77", "files": [{"filename": "src/pr.py"}]},
+            ]
+            wip = ov.collect_work_in_progress(fleet_config=cfg, open_prs_fetcher=open_prs, now=datetime.now(timezone.utc) + timedelta(hours=30), stale_reservation_hours=24.0, env={})
+            self.assertEqual((wip["schema_version"], wip["status"], wip["coverage"]["complete"]), ("1.0", "complete", True))
+            rem = {(b["clone_label"], b["branch"]["text"]): b for b in wip["repos"][0]["remote_branches"]}
+            loc = {(b["clone_label"], b["branch"]["text"]): b for b in wip["repos"][0]["local_branches"]}
+            self.assertFalse(rem[("c1", "cm-claim/task-active")]["stale_reservation_warning"])
+            self.assertFalse(loc[("c1", "cm-claim/task-active")]["stale_reservation_warning"])
+            self.assertFalse(rem[("c2", "cm-claim/task-active")]["stale_reservation_warning"])
+            self.assertFalse(rem[("c1", "cm-claim/task-pr")]["stale_reservation_warning"])
+            self.assertFalse(loc[("c1", "cm-claim/task-pr")]["stale_reservation_warning"])
+            self.assertTrue(rem[("c1", "cm-claim/task-orphan")]["stale_reservation_warning"])
+            self.assertTrue(loc[("c1", "cm-claim/task-orphan")]["stale_reservation_warning"])
+            self.assertTrue(rem[("c1", "cm-claim/task-zero")]["stale_reservation_warning"])
+            self.assertTrue(rem[("c1", "claude/task-zero")]["stale_reservation_warning"])
+
 
 if __name__ == "__main__":
     unittest.main()
