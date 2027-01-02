@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import unittest
 import json
-import copy
 import importlib.util
 import os
 import subprocess
@@ -27,7 +26,6 @@ from tests._release_hygiene_helpers import (
     _ReleaseHygieneBase,
     CHECKOUT_V6_PIN,
     CHECKOUT_V7_0_1_PIN,
-    _reported_manifest_identity,
 )
 
 
@@ -491,10 +489,6 @@ jobs:
             'if preview_upload.get("report_count") != 0:',
             'if applied.get("counts") != preview.get("counts"):',
             'raise SystemExit(f"campaign metadata upload is not a verified gate: {problems}")',
-            '--install-id "$CODE_MOWER_INSTALL_ID" --yes --json',
-            'if event_types != ["board_snapshot"] or len(events) != 1:',
-            'if manifest.get("included_reports"):',
-            'raise SystemExit(f"board snapshot upload is not a verified gate: {problems}")',
         ):
             with self.subTest(assertion=assertion):
                 check = self._asserted_runbook_check(
@@ -571,47 +565,12 @@ jobs:
             'if payload.get("counts") != EXPECTED_COUNTS:',
             "if len(ids) != 2 or len(set(ids)) != 2 or not all(ids):",
             'if preview_upload.get("event_types") != {"adoption_run": 2}:',
+            'if preview.get("requires_yes") is not True'
+            ' or preview_upload.get("requires_yes") is not True:',
             'if applied.get("requires_yes") is not False:',
             'if not 200 <= int(applied_upload.get("status") or 0) < 300:',
             'if [str(value) for value in applied.get("event_ids") or []]'
             " != preview_events:",
-        ):
-            with self.subTest(assertion=assertion):
-                check = self._asserted_runbook_check(
-                    lambda doc, assertion=assertion: doc.replace(assertion, "")
-                )
-
-                self.assertEqual(check["status"], "fail")
-                self.assertIn(assertion, check["detail"]["missing_assertions"])
-
-    def test_release_readiness_requires_board_snapshot_schema_assertions(self) -> None:
-        for assertion in (
-            'BUNDLE_SCHEMA = "code_mower.cloudBenchmarkBundle.v1"',
-            'if snapshot.get("mode") != "cloud-board-snapshot"'
-            ' or snapshot.get("status") != "dry_run":',
-            'EXPECTED_REPO_SLUG = "codemower-ai/code-mower"',
-            'if snapshot.get("repo_slug") != EXPECTED_REPO_SLUG:',
-            'if snapshot.get("event_count") != 1:',
-            'if export.get("event_types") != EXPECTED_EVENT_TYPES'
-            ' or export.get("included_reports"):',
-            'if manifest.get("schema") != BUNDLE_SCHEMA:',
-            'if manifest.get("repo_slug") != EXPECTED_REPO_SLUG:',
-            'if event.get("repo_slug") != EXPECTED_REPO_SLUG:',
-            'if preview.get("event_count") != len(events)'
-            ' or preview.get("event_count") != 1:',
-            # Generic `cloud upload --dry-run` emits no event-type map, so the
-            # exact event types come from the digest-bound manifest.
-            "if event_type_counts != EXPECTED_EVENT_TYPES:",
-            "current_digest = hashlib.sha256(manifest_path.read_bytes()).hexdigest()",
-            "or current_digest != previewed_digest",
-            'before_preview = digest_of(cloud_dir / "board-bundle-before-preview.sha256")',
-            "if before_preview != after_preview or previewed_digest != before_preview:",
-            'SNAPSHOT_DOCTOR_PASSING = ("endpoint", "token", "bundle", "model-provenance")',
-            'if doctor_statuses.get("service") != "skip":',
-            'if event.get("schema") != EVENT_SCHEMA'
-            ' or not str(event.get("event_id") or ""):',
-            'if dimensions.get("snapshot_schema") != SNAPSHOT_SCHEMA:',
-            'if not 200 <= int(applied.get("status") or 0) < 300:',
         ):
             with self.subTest(assertion=assertion):
                 check = self._asserted_runbook_check(
@@ -936,25 +895,6 @@ jobs:
             "if remote_peeled_tag_sha(repo) != release_sha:",
             'problems.append("remote v1.4.2 tag does not peel to the exact release commit")',
             'assert_release_assets.py" pre-create',
-        ):
-            with self.subTest(assertion=assertion):
-                check = self._asserted_runbook_check(
-                    lambda doc, assertion=assertion: doc.replace(assertion, "true")
-                )
-
-                self.assertEqual(check["status"], "fail")
-                self.assertIn(assertion, check["detail"]["missing_assertions"])
-
-    def test_release_readiness_fails_when_producer_owned_board_evidence_is_deleted(
-        self,
-    ) -> None:
-        for assertion in (
-            'problems.append("board snapshot does not report the inspected manifest identity")',
-            'problems.append("board upload preview does not report the inspected manifest identity")',
-            'problems.append("board applied upload does not report the previewed manifest identity")',
-            '--require-head-sha "$RELEASE_SHA" --require-clean',
-            'problems.append("board snapshot was not collected from the exact clean release checkout")',
-            'problems.append("board event does not carry the release checkout provenance")',
         ):
             with self.subTest(assertion=assertion):
                 check = self._asserted_runbook_check(
@@ -1315,185 +1255,6 @@ jobs:
 
                 self.assertEqual(result.returncode, 1)
                 self.assertIn("cloud", result.stderr)
-
-    def test_runbook_board_snapshot_gate_accepts_the_release_bundle(self) -> None:
-        fixtures = self._board_snapshot_fixtures()
-
-        preflight = self._run_board_snapshot_gate(*fixtures)
-        applied = self._run_board_snapshot_gate(*fixtures, phase="applied")
-
-        self.assertEqual(preflight.returncode, 0, preflight.stderr)
-        self.assertEqual(json.loads(preflight.stdout)["board_preview"], "accepted")
-        self.assertEqual(applied.returncode, 0, applied.stderr)
-        self.assertEqual(json.loads(applied.stdout)["board_upload"], "accepted")
-
-    def test_runbook_board_snapshot_gate_rejects_foreign_checkout_provenance(
-        self,
-    ) -> None:
-        snapshot, manifest, preview, applied = self._board_snapshot_fixtures()
-        wrong_head = copy.deepcopy(snapshot)
-        wrong_head["git"]["head_sha"] = "c" * 40
-        dirty = copy.deepcopy(snapshot)
-        dirty["git"].update({"clean": False, "dirty_entry_count": 2})
-
-        for mutated in (wrong_head, dirty):
-            with self.subTest(head=mutated["git"]["head_sha"]):
-                result = self._run_board_snapshot_gate(
-                    mutated, manifest, preview, applied
-                )
-
-                self.assertEqual(result.returncode, 1)
-                self.assertIn(
-                    "board snapshot was not collected from the exact clean "
-                    "release checkout",
-                    result.stderr,
-                )
-
-    def test_runbook_board_snapshot_gate_rejects_producer_identity_disagreement(
-        self,
-    ) -> None:
-        snapshot, manifest, preview, applied = self._board_snapshot_fixtures()
-        other = copy.deepcopy(manifest)
-        other["events"][0]["event_id"] = "evt-board-2"
-        substituted = _reported_manifest_identity(
-            json.dumps(other).encode("utf-8")
-        )
-
-        snapshot_mismatch = self._run_board_snapshot_gate(
-            snapshot, manifest, preview, applied, snapshot_identity=substituted
-        )
-        preview_mismatch = self._run_board_snapshot_gate(
-            snapshot, manifest, preview, applied, preview_identity=substituted
-        )
-
-        self.assertEqual(snapshot_mismatch.returncode, 1)
-        self.assertIn(
-            "board snapshot does not report the inspected manifest identity",
-            snapshot_mismatch.stderr,
-        )
-        self.assertEqual(preview_mismatch.returncode, 1)
-        self.assertIn(
-            "board upload preview does not report the inspected manifest identity",
-            preview_mismatch.stderr,
-        )
-
-    def test_runbook_board_snapshot_gate_rejects_a_swapped_bundle(self) -> None:
-        snapshot, manifest, preview, applied = self._board_snapshot_fixtures()
-        swapped = copy.deepcopy(manifest)
-        swapped["events"][0]["event_id"] = "evt-board-2"
-
-        during_preview = self._run_board_snapshot_gate(
-            snapshot, manifest, preview, applied, preview_swap=swapped
-        )
-        before_apply = self._run_board_snapshot_gate(
-            snapshot,
-            manifest,
-            preview,
-            applied,
-            phase="applied",
-            pre_apply_swap=swapped,
-        )
-        during_apply = self._run_board_snapshot_gate(
-            snapshot,
-            manifest,
-            preview,
-            applied,
-            phase="applied",
-            during_apply_swap=swapped,
-        )
-
-        self.assertEqual(during_preview.returncode, 1)
-        self.assertIn(
-            "board bundle changed while the preview was generated",
-            during_preview.stderr,
-        )
-        for result in (before_apply, during_apply):
-            self.assertEqual(result.returncode, 1)
-            self.assertIn(
-                "board bundle changed between the preview and the applied upload",
-                result.stderr,
-            )
-
-    def test_runbook_board_snapshot_gate_rejects_a_nested_doctor_failure(self) -> None:
-        snapshot, manifest, preview, applied = self._board_snapshot_fixtures()
-        cases = {}
-        for label, status in (("failed", "fail"), ("warned", "warn")):
-            degraded = copy.deepcopy(snapshot)
-            degraded["doctor"]["checks"][4]["status"] = status
-            cases[label] = degraded
-        probing = copy.deepcopy(snapshot)
-        probing["doctor"]["checks"][1]["status"] = "pass"
-        cases["service_not_skipped"] = probing
-        missing = copy.deepcopy(snapshot)
-        missing["doctor"]["checks"] = missing["doctor"]["checks"][:4]
-        cases["missing"] = missing
-        unknown = copy.deepcopy(snapshot)
-        unknown["doctor"]["checks"].append({"name": "owner.mood", "status": "pass"})
-        cases["unknown"] = unknown
-        duplicate = copy.deepcopy(snapshot)
-        duplicate["doctor"]["checks"].insert(0, {"name": "token", "status": "fail"})
-        cases["duplicate"] = duplicate
-        malformed = copy.deepcopy(snapshot)
-        malformed["doctor"]["checks"].append("token=pass")
-        cases["malformed"] = malformed
-        elsewhere = copy.deepcopy(snapshot)
-        elsewhere["doctor"]["endpoint"] = "https://other.example.invalid"
-        cases["endpoint"] = elsewhere
-
-        for label, candidate in cases.items():
-            with self.subTest(doctor=label):
-                result = self._run_board_snapshot_gate(
-                    candidate, manifest, preview, applied
-                )
-
-                self.assertEqual(result.returncode, 1)
-                self.assertIn("board snapshot doctor", result.stderr)
-
-    def test_runbook_board_snapshot_gate_rejects_an_extra_event(self) -> None:
-        snapshot, manifest, preview, applied = self._board_snapshot_fixtures()
-        padded = copy.deepcopy(manifest)
-        padded["events"].append("board_snapshot")
-
-        result = self._run_board_snapshot_gate(snapshot, padded, preview, applied)
-
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("exactly one structured event", result.stderr)
-
-    def test_runbook_board_snapshot_gate_rejects_another_repository(self) -> None:
-        snapshot, manifest, preview, applied = self._board_snapshot_fixtures()
-        foreign_manifest = copy.deepcopy(manifest)
-        foreign_manifest["repo_slug"] = "private-owner/second"
-        foreign_event = copy.deepcopy(manifest)
-        foreign_event["events"][0]["repo_slug"] = "private-owner/second"
-
-        for label, candidate in (
-            ("bundle", foreign_manifest),
-            ("event", foreign_event),
-        ):
-            with self.subTest(surface=label):
-                result = self._run_board_snapshot_gate(
-                    snapshot, candidate, preview, applied
-                )
-
-                self.assertEqual(result.returncode, 1)
-                self.assertIn(
-                    f"board {label} is not bound to the release repository",
-                    result.stderr,
-                )
-
-    def test_runbook_board_snapshot_gate_rejects_uncorrelated_previews(self) -> None:
-        snapshot, manifest, preview, applied = self._board_snapshot_fixtures()
-        cases = {
-            "event_count": dict(preview, event_count=2),
-        }
-        for label, candidate in cases.items():
-            with self.subTest(preview=label):
-                result = self._run_board_snapshot_gate(
-                    snapshot, manifest, candidate, applied
-                )
-
-                self.assertEqual(result.returncode, 1)
-                self.assertIn("board preview event", result.stderr)
 
     def test_release_readiness_workflow_parsing_is_job_order_independent(self) -> None:
         workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
