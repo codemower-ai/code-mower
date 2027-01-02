@@ -178,7 +178,7 @@ def _is_valid_check_run(cr: Any) -> bool:
     if "pull_requests" in cr and (not isinstance(cr["pull_requests"], list) or any(not _is_valid_pr_ref(p) for p in cr["pull_requests"])):
         return False
     concl = cr.get("conclusion")
-    return (isinstance(concl, str) and concl.strip().lower() in _VALID_CHECK_RUN_CONCLUSIONS) if st == "completed" else (concl is None)
+    return (isinstance(concl, str) and concl.strip().lower() in _VALID_CHECK_RUN_CONCLUSIONS) if st == "completed" else (concl is None and cr.get("completed_at") is None)
 def _is_valid_status(st: Any) -> bool:
     if not (isinstance(st, Mapping) and isinstance(st.get("context"), str) and (ctx := st["context"].strip().lower()) and isinstance(st.get("state"), str) and st["state"].strip().lower() in _VALID_STATUS_STATES):
         return False
@@ -587,27 +587,27 @@ def _analyze_head_checks(*, check_runs: Any, statuses: Any, current_head_sha: st
             suite_key = str(cs["id"]) if isinstance(cs, Mapping) and _pos_int(cs.get("id")) else ""
             st_key, st_fut = _iso_sort_key(cr.get("started_at"), limit=ts_limit)
             cp_key, cp_fut = _iso_sort_key(cr.get("completed_at"), limit=ts_limit)
-            has_fut = st_fut or cp_fut
-            ambiguous_ordering = ambiguous_ordering or has_fut
+            has_bad_ts = st_fut or cp_fut or (bool(st_key) and bool(cp_key) and cp_key < st_key) or (status != "completed" and cr.get("completed_at") is not None)
+            ambiguous_ordering = ambiguous_ordering or has_bad_ts
             cid = cr["id"] if _pos_int(cr.get("id")) else 0
-            cr_entries.append((name or str(idx), app_key, suite_key, st_key, cp_key, has_fut, cid, idx, outcome, is_scoped))
-            if is_scoped:
+            cr_entries.append((name or str(idx), app_key, suite_key, st_key, cp_key, has_bad_ts, cid, idx, outcome, is_scoped))
+            if is_scoped and not has_bad_ts:
                 _note_ts(cr.get("started_at") or cr.get("completed_at"))
     name_apps: dict[str, set[str]] = {}
     for nkey, akey, *_ in cr_entries:
         if akey:
             name_apps.setdefault(nkey, set()).add(akey)
     cr_raw_groups: dict[str, list[tuple[str, str, bool, int, int, str, bool]]] = {}
-    for nkey, akey, skey, st_key, cp_key, has_fut, cid, idx, outcome, is_scoped in cr_entries:
+    for nkey, akey, skey, st_key, cp_key, has_bad_ts, cid, idx, outcome, is_scoped in cr_entries:
         eff_app = next(iter(name_apps[nkey])) if (not akey and len(name_apps.get(nkey, ())) == 1) else akey
-        cr_raw_groups.setdefault(f"cr:{eff_app}:{skey}:{nkey}", []).append((st_key, cp_key, has_fut, cid, idx, outcome, is_scoped))
+        cr_raw_groups.setdefault(f"cr:{eff_app}:{skey}:{nkey}", []).append((st_key, cp_key, has_bad_ts, cid, idx, outcome, is_scoped))
     for grp_key, raw_runs in cr_raw_groups.items():
         has_pending = any(r[5] == "pending" for r in raw_runs)
         eff_runs = raw_runs if has_pending else ([r for r in raw_runs if not r[2]] or raw_runs)
         has_valid_start = any(r[0] for r in eff_runs)
-        for st_key, cp_key, has_fut, cid, idx, outcome, is_scoped in eff_runs:
-            ts_key = "" if has_fut else (st_key if has_valid_start else cp_key)
-            grouped.setdefault(grp_key, []).append(((ts_key, cid, "" if has_fut else cp_key, idx), outcome, is_scoped))
+        for st_key, cp_key, has_bad_ts, cid, idx, outcome, is_scoped in eff_runs:
+            ts_key = "" if has_bad_ts else (st_key if has_valid_start else cp_key)
+            grouped.setdefault(grp_key, []).append(((ts_key, cid, "" if has_bad_ts else cp_key, idx), outcome, is_scoped))
     gate_statuses: list[tuple[tuple[str, int, str, int], bool]] = []
     for idx, st in enumerate(st_list or ()):
         ctx, state = str(st.get("context") or "").strip().lower(), str(st.get("state") or "").strip().lower()
