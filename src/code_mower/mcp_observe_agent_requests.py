@@ -13,7 +13,7 @@ from typing import Any
 
 from . import agent_requests as ar, config as cm_config, decisions, doctor_fleet, fleet_exec, mcp_observe_workspace as ws
 from .mcp_observe_tools import (
-    _FAILING_CHECK_CONCLUSIONS, _OWNER_HOLD_LABELS, _OWNER_HOLD_TOKENS, _TRUSTED_GATE_CREATORS,
+    _FAILING_CHECK_CONCLUSIONS, _OWNER_HOLD_LABELS, _TRUSTED_GATE_CREATORS,
     _check_run_matches_pr, _gh_get_json, _is_trusted_audit_check_run, build_owner_next_action,
 )
 
@@ -28,6 +28,7 @@ _VALID_CHECK_RUN_STATUSES = _PENDING_CHECK_STATUSES | frozenset({"completed"})
 _VALID_CHECK_RUN_CONCLUSIONS = _FAILING_CHECK_CONCLUSIONS | frozenset({"success", "neutral", "skipped", "stale"})
 _VALID_STATUS_STATES = frozenset({"pending", "failure", "error", "success"})
 _GATE_CONTEXTS, _GATE_CONTEXT_PREFIXES = frozenset({"code-mower/gate", "code-mower/gate-shadow"}), ("code-mower/gate/", "code-mower/gate-shadow/")
+_OWNER_HOLD_DESC_PREFIXES = ("owner action required", "protected path", "protected-path", "needs owner", "needs-owner", "manual approval", "p2 round limit")
 MAX_INBOX_THREADS_PER_REPO, MAX_INBOX_THREADS_PER_REPO_LIMIT, MAX_COMMENT_PAGES = 50, 100, 5
 MAX_INBOX_PAGES_PER_PHASE, MAX_INBOX_PAGES_PER_CALL, _GITHUB_ISSUES_PER_PAGE = 20, 5, 100
 MAX_REPO_DIAGNOSTICS, MAX_DIAGNOSTIC_THREAD_NUMBERS, MAX_DIAGNOSTIC_INVALID_REASONS, MAX_MARKDOWN_DIAGNOSTIC_REPOS = 25, 10, 10, 10
@@ -512,8 +513,10 @@ def _latest_activity_timestamp(req: ar.ReconstructedAgentRequest, thread: Mappin
         if accepted_check_ts is not None and accepted_check_ts <= limit:
             candidates.append(accepted_check_ts)
     return max(candidates) if candidates else None
-def _iso_sort_key(raw: Any) -> str:
-    return dt.isoformat() if (dt := _safe_parse_utc(raw)) is not None else ""
+def _iso_sort_key(raw: Any, *, limit: datetime | None = None) -> tuple[str, bool]:
+    if (dt := _safe_parse_utc(raw)) is None:
+        return "", False
+    return ("", True) if (limit is not None and dt > limit) else (dt.isoformat(), False)
 def _pick_latest(entries: Sequence[tuple[tuple[str, int, int], ...]]) -> tuple[tuple[Any, ...], bool]:
     all_ids = all(e[0][1] > 0 for e in entries)
     ts_entries = [e for e in entries if e[0][0]]
@@ -570,7 +573,9 @@ def _analyze_head_checks(*, check_runs: Any, statuses: Any, current_head_sha: st
             app, cs = cr.get("app"), cr.get("check_suite")
             app_key = str(app.get("slug") or app.get("id") or "").strip().lower() if isinstance(app, Mapping) else ""
             suite_key = str(cs["id"]) if isinstance(cs, Mapping) and _pos_int(cs.get("id")) else ""
-            okey = (_iso_sort_key(cr.get("completed_at") or cr.get("started_at")), cr["id"] if _pos_int(cr.get("id")) else 0, idx)
+            ts_key, ts_fut = _iso_sort_key(cr.get("completed_at") or cr.get("started_at"), limit=ts_limit)
+            ambiguous_ordering = ambiguous_ordering or ts_fut
+            okey = (ts_key, cr["id"] if _pos_int(cr.get("id")) else 0, idx)
             cr_entries.append((name or str(idx), app_key, suite_key, okey, outcome, is_scoped))
             if is_scoped:
                 _note_ts(cr.get("started_at") or cr.get("completed_at"))
@@ -584,12 +589,14 @@ def _analyze_head_checks(*, check_runs: Any, statuses: Any, current_head_sha: st
     gate_statuses: list[tuple[tuple[str, int, int], bool]] = []
     for idx, st in enumerate(st_list or ()):
         ctx, state = str(st.get("context") or "").strip().lower(), str(st.get("state") or "").strip().lower()
-        okey = (_iso_sort_key(st.get("updated_at") or st.get("created_at")), st["id"] if _pos_int(st.get("id")) else 0, -idx)
+        ts_key, ts_fut = _iso_sort_key(st.get("updated_at") or st.get("created_at"), limit=ts_limit)
+        ambiguous_ordering = ambiguous_ordering or ts_fut
+        okey = (ts_key, st["id"] if _pos_int(st.get("id")) else 0, -idx)
         is_trusted_cm = isinstance(st.get("creator"), Mapping) and str(st["creator"].get("login") or "").strip().lower() in _TRUSTED_GATE_CREATORS
         if ctx in _GATE_CONTEXTS or ctx.startswith(_GATE_CONTEXT_PREFIXES):
             if ctx == "code-mower/gate" and is_trusted_cm and state in _VALID_STATUS_STATES:
                 desc_l = str(st.get("description") or "").strip().lower()
-                gate_statuses.append((okey, state != "success" and not desc_l.startswith("waiting for ") and any(tok in desc_l for tok in _OWNER_HOLD_TOKENS)))
+                gate_statuses.append((okey, state != "success" and desc_l.startswith(_OWNER_HOLD_DESC_PREFIXES)))
             continue
         is_scoped = True if ctx.startswith("code-mower/audit/") else (st.get("required") is True or (required_checks is not None and bool(ctx) and ctx in required_checks))
         if (ctx.startswith("code-mower/audit/") and not is_trusted_cm) or (not ctx.startswith("code-mower/audit/") and (st.get("required") is False or (required_checks is not None and not is_scoped))):
