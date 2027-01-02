@@ -359,7 +359,44 @@ class McpObserveAgentRequestsTests(unittest.TestCase):
         st_same_name = run_st({**pr_waiting, "check_runs": [{"id": 1, "name": "test", "status": "in_progress", "started_at": iso(5), "head_sha": SHA_A, "app": {"slug": "app-a"}}, {"id": 2, "name": "test", "status": "completed", "conclusion": "success", "started_at": iso(10), "head_sha": SHA_A, "app": {"slug": "app-b"}}]}, 180)
         st_mixed_app = run_st({**pr_waiting, "check_runs": [{"id": 1, "name": "ci / test", "status": "completed", "conclusion": "failure", "required": True, "completed_at": iso(5), "head_sha": SHA_A}, {"id": 2, "name": "ci / test", "status": "completed", "conclusion": "failure", "required": True, "completed_at": iso(8), "head_sha": SHA_A}, {"id": 3, "name": "ci / test", "status": "completed", "conclusion": "success", "required": True, "completed_at": iso(10), "head_sha": SHA_A, "app": {"slug": "github-actions"}}]}, 180)
         st_diff_suite = run_st({**pr_waiting, "check_runs": [{"id": 1, "name": "test", "status": "completed", "conclusion": "failure", "required": True, "head_sha": SHA_A, "app": {"slug": "github-actions"}, "check_suite": {"id": 101}}, {"id": 2, "name": "test", "status": "completed", "conclusion": "failure", "required": True, "head_sha": SHA_A, "app": {"slug": "github-actions"}, "check_suite": {"id": 102}}]}, 15)
-        self.assertEqual((st_overlap["request"]["escalation"]["classification"], st_exec_rec["request"]["escalation"]["classification"], st_same_name["request"]["escalation"]["classification"], st_mixed_app["request"]["escalation"]["classification"], st_diff_suite["request"]["escalation"]["classification"]), ("transient_waiting", "waiting_ack", "transient_waiting", "potentially_stalled", "waiting_ack"))
+        self.assertEqual((st_overlap["request"]["escalation"]["classification"], st_exec_rec["request"]["escalation"]["classification"], st_exec_rec["request"]["escalation"]["reason"], st_same_name["request"]["escalation"]["classification"], st_mixed_app["request"]["escalation"]["classification"], st_diff_suite["request"]["escalation"]["classification"]), ("transient_waiting", "blocked_needs_owner", "repeated_same_sha_failure", "transient_waiting", "potentially_stalled", "waiting_ack"))
+        # Issue #1765 regressions: protected-path & P2-cap gate owner holds vs CI/transient P2 descriptions, and audit rerun recency ordering.
+        for hold_state, hold_desc in (
+            ("pending", "P2 cap 2/2 reached on protected path (.github/workflows/ci.yml); owner check-in required."),
+            ("pending", f"P2 cap 2/2 reached on protected path (.github/workflows/{'a' * 90}"[:140]),
+            ("pending", "P2 cap 2/2 reached on protected path; owner check-in required"),
+            ("pending", f"P2 cap 2/2 reached on {SHA_A[:7]}; owner decision required."),
+            ("pending", "P2 cap 2/2 reached; owner decision required"),
+            ("pending", "owner-sitting: waiting on owner"),
+            ("pending", "needs-owner: waiting on owner"),
+            ("failure", "Owner action required: test integrity guard triggered (tests/test_x.py)."),
+            ("pending", "Shared HEAD (#41, #42): #42 P2 cap 2/2 reached on protected path (.github/workflows/ci.yml); owner check-in required."),
+        ):
+            st_h = run_st({**pr_waiting, "check_runs": [], "statuses": [{"id": 50, "context": "code-mower/gate", "state": hold_state, "description": hold_desc, "updated_at": iso(10), "creator": {"login": "code-mower-gate[bot]"}}]}, 10)
+            self.assertEqual((st_h["request"]["escalation"]["classification"], st_h["request"]["escalation"]["reason"], st_h["coverage"]["complete"]), ("blocked_needs_owner", "owner_hold", True), hold_desc)
+        for non_hold_state, non_hold_desc in (
+            ("failure", "CI checks failed: check protected path"),
+            ("failure", "CI check failed: P2 cap 2/2 reached on protected path"),
+            ("failure", "Required CI check failed: check protected path"),
+            ("pending", "Waiting for CI checks: check protected path"),
+            ("pending", "P2 cap 2/2 reached; waiting for CI before owner check-in"),
+            ("pending", "P2 cap 2/2 reached; waiting for CI before owner decision"),
+            ("pending", f"P2 cap 2/2 eligible on {SHA_A[:7]}; waiting for follow-up issue log."),
+            ("pending", f"P2 cap 2/2 follow-up issue unavailable on {SHA_A[:7]}."),
+            ("failure", "Audit blocked: claude:blocked, codex:blocked"),
+            ("pending", "Shared HEAD (#41, #42): #41 P2 cap 2/2 reached on protected path (.github/workflows/ci.yml); owner check-in required."),
+            ("success", "P2 cap 2/2 reached on protected path (.github/workflows/ci.yml); owner check-in required."),
+        ):
+            st_nh = run_st({**pr_waiting, "check_runs": [], "statuses": [{"id": 51, "context": "code-mower/gate", "state": non_hold_state, "description": non_hold_desc, "updated_at": iso(10), "creator": {"login": "code-mower-gate[bot]"}}]}, 10)
+            self.assertEqual((st_nh["request"]["escalation"]["classification"], st_nh["coverage"]["complete"]), ("waiting_ack", True), non_hold_desc)
+        st_new_pass = run_st({**pr_waiting, "check_runs": [audit_cr(42, "completed", id=9, conclusion="failure", started_at=iso(1), completed_at=iso(4)), audit_cr(42, "completed", id=10, conclusion="failure", started_at=iso(5), completed_at=iso(25)), audit_cr(42, "completed", id=11, conclusion="success", started_at=iso(10), completed_at=iso(15))]}, 30)
+        st_tie_id = run_st({**pr_waiting, "check_runs": [audit_cr(42, "completed", id=9, conclusion="failure", started_at=iso(1), completed_at=iso(4)), audit_cr(42, "completed", id=10, conclusion="success", started_at=iso(10), completed_at=iso(25)), audit_cr(42, "completed", id=11, conclusion="failure", started_at=iso(10), completed_at=iso(15))]}, 30)
+        st_mix_start = run_st({**pr_waiting, "check_runs": [audit_cr(42, "completed", id=1, conclusion="failure", started_at=None, completed_at=iso(1)), audit_cr(42, "completed", id=2, conclusion="failure", started_at=iso(20), completed_at=iso(25)), audit_cr(42, "completed", id=3, conclusion="success", started_at=iso(10), completed_at=iso(15))]}, 30)
+        st_fut_start = run_st({**pr_waiting, "check_runs": [audit_cr(42, "completed", id=1, conclusion="failure", started_at=iso(1), completed_at=iso(5)), audit_cr(42, "completed", id=2, conclusion="failure", started_at=iso(6), completed_at=iso(8)), audit_cr(42, "completed", id=3, conclusion="success", started_at="2099-01-01T00:00:00Z", completed_at=iso(10))]}, 30)
+        st_fut_comp = run_st({**pr_waiting, "check_runs": [audit_cr(42, "completed", id=1, conclusion="failure", started_at=iso(1), completed_at=iso(5)), audit_cr(42, "completed", id=2, conclusion="failure", started_at=iso(6), completed_at=iso(8)), audit_cr(42, "completed", id=3, conclusion="success", started_at=iso(10), completed_at="2099-01-01T00:00:00Z")]}, 30)
+        st_fut_mixed = run_st({**pr_waiting, "check_runs": [audit_cr(42, "completed", id=1, conclusion="failure", completed_at=iso(5)), audit_cr(42, "completed", id=2, conclusion="failure", completed_at=iso(8)), audit_cr(42, "completed", id=3, conclusion="success", started_at="2099-01-01T00:00:00Z", completed_at="2099-01-01T00:00:00Z")]}, 30)
+        st_fut_untimed = run_st({**pr_waiting, "check_runs": [audit_cr(42, "completed", id=1, conclusion="failure"), audit_cr(42, "completed", id=2, conclusion="failure"), audit_cr(42, "completed", id=3, conclusion="success", started_at="2099-01-01T00:00:00Z")]}, 30)
+        self.assertEqual((st_new_pass["request"]["escalation"]["classification"], st_tie_id["request"]["escalation"]["reason"], st_mix_start["request"]["escalation"]["reason"], st_mix_start["coverage"]["complete"], st_fut_start["request"]["escalation"]["reason"], st_fut_start["coverage"]["complete"], st_fut_comp["request"]["escalation"]["reason"], st_fut_comp["coverage"]["complete"], st_fut_mixed["request"]["escalation"]["reason"], st_fut_mixed["coverage"]["complete"], st_fut_untimed["request"]["escalation"]["reason"], st_fut_untimed["coverage"]["complete"]), ("waiting_ack", "repeated_same_sha_failure", "repeated_same_sha_failure", False, "repeated_same_sha_failure", False, "repeated_same_sha_failure", False, "repeated_same_sha_failure", False, "repeated_same_sha_failure", False))
         pr_ci = {**pr_waiting, "check_runs": [{"id": 4, "name": "optional-lint", "status": "in_progress", "started_at": iso(175), "head_sha": SHA_A}]}
         bad_pol_st = run_st(pr_ci, 180, policy_fetcher=lambda _r: {"branch_protection": {"required_checks": None}})
         auto_pol_st = run_st(pr_ci, 180, policy_fetcher=lambda _r: {"branch_protection": {"required_checks": "auto"}})
