@@ -540,11 +540,17 @@ def _analyze_head_checks(*, check_runs: Any, statuses: Any, current_head_sha: st
         if (sutc := _safe_parse_utc(raw_ts)) is not None and (ts_limit is None or sutc <= ts_limit):
             latest_cr_ts = sutc if (latest_cr_ts is None or sutc > latest_cr_ts) else latest_cr_ts
 
+    ambiguous_ordering = False
     cr_entries: list[tuple[str, str, str, tuple[str, int, int], str, bool]] = []
     for idx, cr in enumerate(cr_list or ()):
         name = str(cr.get("name") or "").strip().lower()
         if name.startswith("code-mower/audit/"):
-            if not _is_trusted_audit_check_run(cr) or pr_number is None or not _check_run_matches_pr(cr, pr_number, current_head_sha):
+            if not _is_trusted_audit_check_run(cr):
+                continue
+            if pr_number is None or not _check_run_matches_pr(cr, pr_number, current_head_sha):
+                prs = cr.get("pull_requests") or ()
+                if not (pr_number is not None and prs and all(p["number"] != pr_number for p in prs)):
+                    ambiguous_ordering = True
                 continue
             if repo_id is not None and any(p["number"] == pr_number and isinstance(p.get("base"), Mapping) and p["base"]["repo"]["id"] != repo_id for p in (cr.get("pull_requests") or ())):
                 continue
@@ -583,7 +589,7 @@ def _analyze_head_checks(*, check_runs: Any, statuses: Any, current_head_sha: st
         if ctx in _GATE_CONTEXTS or ctx.startswith(_GATE_CONTEXT_PREFIXES):
             if ctx == "code-mower/gate" and is_trusted_cm and state in _VALID_STATUS_STATES:
                 desc_l = str(st.get("description") or "").strip().lower()
-                gate_statuses.append((okey, state in {"failure", "error"} and not desc_l.startswith("waiting for ") and any(tok in desc_l for tok in _OWNER_HOLD_TOKENS)))
+                gate_statuses.append((okey, state != "success" and not desc_l.startswith("waiting for ") and any(tok in desc_l for tok in _OWNER_HOLD_TOKENS)))
             continue
         is_scoped = True if ctx.startswith("code-mower/audit/") else (st.get("required") is True or (required_checks is not None and bool(ctx) and ctx in required_checks))
         if (ctx.startswith("code-mower/audit/") and not is_trusted_cm) or (not ctx.startswith("code-mower/audit/") and (st.get("required") is False or (required_checks is not None and not is_scoped))):
@@ -594,10 +600,15 @@ def _analyze_head_checks(*, check_runs: Any, statuses: Any, current_head_sha: st
             if is_trusted_cm:
                 _note_ts(st.get("updated_at") or st.get("created_at"))
     gate_latest, gate_ambig = _pick_latest(gate_statuses) if gate_statuses else ((("", 0, 0), False), False)
-    ambiguous_ordering = gate_ambig
+    ambiguous_ordering = ambiguous_ordering or gate_ambig
     has_gate_owner_hold = (any(e[1] for e in gate_statuses) if gate_ambig else bool(gate_latest[1])) if gate_statuses else False
     has_pending_scoped = has_pending_unscoped = has_repeated_failure = False
-    for runs in grouped.values():
+    for grp_key, runs in grouped.items():
+        if grp_key.startswith("cr:") and any(r[1] == "pending" for r in runs):
+            for _, out, is_scoped in runs:
+                if out == "pending":
+                    has_pending_scoped, has_pending_unscoped = has_pending_scoped or is_scoped, has_pending_unscoped or (not is_scoped)
+            continue
         (_, latest_outcome, is_scoped), grp_ambig = _pick_latest(runs)
         ambiguous_ordering = ambiguous_ordering or grp_ambig
         if latest_outcome == "pending":
