@@ -537,6 +537,8 @@ def _pick_latest(entries: Sequence[tuple[tuple[str, int, str, int], ...]]) -> tu
         untimed = [e for e in entries if not e[0][0]]
         if all_ids and untimed and (newer_pending := [e for e in untimed if e[1] == "pending" and e[0][1] > latest[0][1]]):
             latest = max(newer_pending, key=lambda e: e[0][1:])
+        elif untimed and latest[1] == "passed" and (newer_failed := [e for e in untimed if e[1] == "failed" and (not e[0][2] or e[0][2] >= latest[0][0]) and (not all_ids or e[0][1] > latest[0][1])]):
+            latest = max(newer_failed, key=lambda e: e[0][1:])
         ambig = len(entries) > 1 and ((not all_ids and (bool(untimed) or any(e[0][0] == latest[0][0] and e[1] != latest[1] for e in ts_entries))) or any(e[1] != "pending" for e in untimed))
         return latest, ambig
     if all_ids:
