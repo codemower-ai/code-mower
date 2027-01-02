@@ -583,6 +583,15 @@ documents:
 - path: docs/v422-release-runbook.md
   status: frozen
   sha256: 7ddde578643d5beb2f48d4057f89474662ae847b4d90d78974796c2958de78df
+- path: docs/v430-qualification.md
+  status: frozen
+  sha256: b9a6ac4e529ea99b15f15c04e7eaefaee15545d5a268348a48e0144f527926ec
+- path: docs/v430-release-notes.md
+  status: frozen
+  sha256: eb99591490d2ba68fe6caa8f7d1332f0949d08aec4250f8b532aad805bb0859d
+- path: docs/v430-release-runbook.md
+  status: frozen
+  sha256: 0366379370c032e717c0bec814e88fda412a2134ae30dd3509ece9d1065e2a4e
 - path: docs/v12-release-notes.md
   status: frozen
   sha256: 88fc41d55a68ccd63757ff1c8be9655ef945a014a02ee520b6698de3e4db2cfb

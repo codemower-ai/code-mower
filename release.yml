@@ -1,9 +1,9 @@
 schema: code_mower.release.v1
-version: 4.2.2
-previous_version: 4.2.1
-previous_wheel_sha256: 65f66df14ab4e2a0e1b393a115bafd1d21e77e755e5e4558ba161a4b2ee82bc7
-tag: v4.2.2
-package_spec: code-mower==4.2.2
+version: 4.3.0
+previous_version: 4.2.2
+previous_wheel_sha256: ea98db36fdf5c14005af75e4b11539b4865787bc01b82a02ffa656f647225976
+tag: v4.3.0
+package_spec: code-mower==4.3.0
 stage: stable
 python:
   minimum: "3.12"
@@ -12,9 +12,9 @@ python:
     - "3.13"
     - "3.14"
 documents:
-  notes: docs/v422-release-notes.md
-  qualification: docs/v422-qualification.md
-  runbook: docs/v422-release-runbook.md
+  notes: docs/v430-release-notes.md
+  qualification: docs/v430-qualification.md
+  runbook: docs/v430-release-runbook.md
   installation: docs/install.md
   publication: docs/pypi-release.md
 required_modules:
@@ -141,10 +141,12 @@ required_modules:
   - context_command.py
   - agent_requests.py
   - mcp_observe_agent_requests.py
+  - claim_refs.py
+  - agent_request_cli.py
 required_docs:
-  - docs/v422-release-notes.md
-  - docs/v422-qualification.md
-  - docs/v422-release-runbook.md
+  - docs/v430-release-notes.md
+  - docs/v430-qualification.md
+  - docs/v430-release-runbook.md
   - docs/v2-zero-workflow-onboarding.md
   - docs/thin-onboarding.md
   - docs/linux-container-runtime.md
